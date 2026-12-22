@@ -125,6 +125,37 @@ void x86_branch(emitter_t *e, uint32_t end, uint32_t target,
   chain(e, end, target);
 }
 
+// A translated block can be reused after Status.CU1 changes. Guard every
+// FPR access and let the selected operation raise CpU on the disabled path.
+static void require_cu1(emitter_t *e, uint32_t pc) {
+  emit(0xf7, 0x87); // test dword [rdi+status], CU1
+  imm(e, offsetof(CPU_state, cp0.status) - REG_BIAS);
+  imm(e, CU1_ENABLE << 28);
+  emit(0x75, 0);
+  uint8_t *skip = e->out - 1;
+  x86_helper(e, pc, jit_select_helper(e->inst));
+  patch_skip(e, skip);
+}
+
+static void fpr_access(emitter_t *e, int index, bool wide, bool store) {
+  if (wide) emit(0x48); // REX.W selects a pair of registers
+  emit(store ? 0x89 : 0x8b, 0x87);
+  imm(e, offsetof(CPU_state, fpr32i) + index * 4 - REG_BIAS);
+}
+
+void x86_fpu_transfer(emitter_t *e, uint32_t pc, int gpr, int fpr, bool to_fp) {
+  require_cu1(e, pc);
+  if (to_fp) load(e, gpr);
+  fpr_access(e, fpr, false, to_fp);
+  if (!to_fp) save(e, gpr);
+}
+
+void x86_fpu_move(emitter_t *e, uint32_t pc, int dst, int src, bool wide) {
+  require_cu1(e, pc);
+  fpr_access(e, src, wide, false);
+  fpr_access(e, dst, wide, true);
+}
+
 static void slow_memory_if_nonzero(emitter_t *e, uint32_t pc) {
   emit(0x74, 0);
   uint8_t *skip = e->out - 1;

@@ -24,6 +24,8 @@ void x86_jump_reg(emitter_t *e, uint32_t end, int reg);
 void x86_branch(emitter_t *e, uint32_t end, uint32_t target,
                 enum condition cond, int lhs, int rhs);
 void x86_constant(emitter_t *e, int dest, uint32_t value);
+void x86_fpu_transfer(emitter_t *e, uint32_t pc, int gpr, int fpr, bool to_fp);
+void x86_fpu_move(emitter_t *e, uint32_t pc, int dst, int src, bool wide);
 void x86_move(emitter_t *e, int dest, int src);
 void x86_cmov(emitter_t *e, int dest, int src, int test, bool nonzero);
 void x86_imm(emitter_t *e, enum alu_op op, int dest, int src, uint32_t value);

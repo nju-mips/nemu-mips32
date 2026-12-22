@@ -356,6 +356,7 @@ static inline void setFPCondCode(uint8_t cc, bool v) {
 #define EXC_CPU 11    /* ????? */
 #define EXC_OV 12     /* arithmetic overflow */
 #define EXC_TRAP 13   /* trap */
+#define EXC_FPE 15    /* floating-point exception */
 
 #define EX_EJTAG_DEBUG 1
 #define EX_RESET 2
@@ -453,6 +454,7 @@ typedef struct {
 } Inst; // Instruction
 
 extern CPU_state cpu;
+void raise_exception(uint32_t exception);
 int init_cpu(vaddr_t entry);
 void nemu_set_irq(int irqno, bool val);
 

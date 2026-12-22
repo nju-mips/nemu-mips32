@@ -10,13 +10,13 @@
 #include <unistd.h>
 
 #include "cpu/decode.h"
+#include "cpu/fpu.h"
 #include "cpu/jit.h"
 #include "cpu/memory.h"
 #include "cpu/mmu.h"
 #include "debug.h"
 #include "device.h"
 #include "monitor.h"
-#include "softfloat/softfloat.h"
 #include "utils/elfsym.h"
 
 #define IMPL_CPU
@@ -142,15 +142,15 @@ static ALWAYS_INLINE void vaddr_write(
   }
 }
 
-#if CONFIG_JIT
-uint32_t jit_read(vaddr_t addr, int len) {
+uint32_t cpu_read(vaddr_t addr, int len) {
   return vaddr_read(addr, len);
 }
 
-void jit_write(vaddr_t addr, int len, uint32_t data) {
+void cpu_write(vaddr_t addr, int len, uint32_t data) {
   vaddr_write(addr, len, data);
 }
 
+#if CONFIG_JIT
 void jit_flush_mmu(void) { clear_mmu_cache(); }
 #endif
 
@@ -229,6 +229,7 @@ int init_cpu(vaddr_t entry) {
   cpu.cp0.config.M = 1;  // config1 present
 
   // init cp0 config 1
+  cpu.cp0.config1.FP = 1;
   cpu.cp0.config1.DA = 3; // 4=$3+1 ways dcache
   cpu.cp0.config1.DL = 3; // 16=2^($3 + 1) bytes per line
   cpu.cp0.config1.DS = 2; // 256=2^($2 + 6) sets
@@ -367,10 +368,6 @@ ALWAYS_INLINE const void *decoder_get_handler(Inst inst,
     const void *regimm_table[64],
     const void *cop0_table_rs[32],
     const void *cop0_table_func[64],
-    const void *cop1_table_rs[32],
-    const void *cop1_table_rs_S[64],
-    const void *cop1_table_rs_D[64],
-    const void *cop1_table_rs_W[64],
     const void *opcode_table[64]) {
   const void *handler = NULL;
   switch (inst.op) {
@@ -381,20 +378,6 @@ ALWAYS_INLINE const void *decoder_get_handler(Inst inst,
       handler = cop0_table_func[inst.func];
     else
       handler = cop0_table_rs[inst.rs];
-    break;
-  case 0x11:
-    switch (inst.rs) {
-    case FPU_FMT_S:
-      handler = cop1_table_rs_S[inst.func];
-      break;
-    case FPU_FMT_D:
-      handler = cop1_table_rs_D[inst.func];
-      break;
-    case FPU_FMT_W:
-      handler = cop1_table_rs_W[inst.func];
-      break;
-    default: handler = cop1_table_rs[inst.rs]; break;
-    }
     break;
   case 0x1c: handler = special2_table[inst.func]; break;
   case 0x1f:

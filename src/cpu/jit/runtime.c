@@ -53,6 +53,8 @@ static void retire_chain(jit_trace_t *trace) {
   trace->retired = 0;
 }
 
+static void finish_step(uint32_t next, enum jit_exit reason);
+
 // A tail call leaves the code cache before a helper can invalidate it.
 uint64_t jit_invoke(uint32_t pc, uint32_t bits, jit_helper_t helper) {
   retire_chain(&cache.trace);
@@ -61,7 +63,11 @@ uint64_t jit_invoke(uint32_t pc, uint32_t bits, jit_helper_t helper) {
   ON_CONFIG(INSTR_LOG, instr_enqueue_pc(pc));
   ON_CONFIG(INSTR_LOG, instr_enqueue_instr(bits));
   stats.helpers++;
+  bool in_slot = cpu.is_delayslot;
   helper((Inst){.val = bits});
+  // BC1 may start a delay slot or annul it. A helper already in a
+  // delay slot instead completes the pending branch.
+  finish_step(cpu.pc + 4, !in_slot && cpu.is_delayslot ? DELAY : HELPER);
   return ((uint64_t)HELPER << 32) | pc;
 }
 
@@ -94,7 +100,7 @@ static void single_step(void) {
     cpu.cp0.badvaddr = cpu.pc;
     raise_exception(EXC_AdEL);
   } else {
-    i.val = jit_read(cpu.pc, 4);
+    i.val = cpu_read(cpu.pc, 4);
   }
   if (cpu.has_exception) {
     ON_CONFIG(INSTR_LOG, instr_enqueue_pc(cpu.pc));
@@ -105,22 +111,18 @@ static void single_step(void) {
 
   uint64_t result = execute(jit_step_lookup(&cache, cpu.pc, i));
   enum jit_exit reason = result >> 32;
-  if (reason != HELPER) {
-    ON_CONFIG(INSTR_LOG, instr_enqueue_pc(cpu.pc));
-    ON_CONFIG(INSTR_LOG, instr_enqueue_instr(i.val));
-    stats.native++;
-  }
-  finish_step((uint32_t)result + (reason == HELPER ? 4 : 0), reason);
+  if (reason == HELPER) return;
+  ON_CONFIG(INSTR_LOG, instr_enqueue_pc(cpu.pc));
+  ON_CONFIG(INSTR_LOG, instr_enqueue_instr(i.val));
+  stats.native++;
+  finish_step((uint32_t)result, reason);
 }
 
 static void run_chain(void) {
   do {
     uint64_t result = execute(jit_lookup(&cache, cpu.pc));
     enum jit_exit reason = result >> 32;
-    if (reason == HELPER) {
-      finish_step(cpu.pc + 4, HELPER);
-      return;
-    }
+    if (reason == HELPER) return;
     retire_chain(&cache.trace);
     cpu.pc = (uint32_t)result;
     if (reason == DELAY) {

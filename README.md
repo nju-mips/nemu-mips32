@@ -68,6 +68,17 @@ JIT 可翻译 KSEG0 和 KSEG1 中的 DDR 和 BRAM 代码。写入已翻译的代
 开启中断、执行非空延迟槽或通过 TLB 取指时，JIT 使用单指令翻译块。
 GDB、差分测试和逐条日志同样使用单指令翻译块。
 
+### 浮点执行
+
+两个引擎都使用小端 MIPS32 的 FR=0 寄存器布局。双精度数的低字放在偶数寄存器，
+高字放在相邻的奇数寄存器。支持 S、D 标量运算、W 和 L 转换、16 种比较条件、
+条件移动、BC1 分支及其 likely 形式、浮点访存和标量 COP1X 乘加。
+不支持 FR=1、成对单精度 PS 和 NaN2008。
+
+JIT 直接生成 MFC1、MTC1、MFHC1、MTHC1 和 MOV.S/D 的 x86-64 搬运指令，
+执行时检查 Status.CU1。其他浮点操作在翻译时绑定对应的 C 函数。解释器在执行时
+选择操作。两条路径共用 SoftFloat 和 FCSR 的舍入、异常及写回规则。
+
 ### 运行和验证
 
 将 [mipstest](https://github.com/nju-mips/mipstest) 和
@@ -82,6 +93,7 @@ make run-insttest
 make run-intrtest
 make run-extest
 make run-tlbtest
+make run-fputest
 make run-cputests
 make run-microbench INPUT=REF
 ```
@@ -95,11 +107,12 @@ make run-microbench INPUT=REF
 | 字段 | 含义 |
 | --- | --- |
 | `native` | 生成的 x86-64 代码执行的客户指令数，包含合并执行的空延迟槽 |
-| `helpers` | 翻译块调用 C 辅助函数的次数，包括 CP0、TLB、异常和访存慢路径 |
+| `helpers` | 翻译块调用 C 辅助函数的次数，包括浮点操作、CP0、TLB、异常和访存慢路径 |
 | `fetch_faults` | 取指阶段触发的异常次数，此时尚未执行客户指令 |
 
 `tests/jit-suite.sh` 运行上述测试，并在独立目录编译一份关闭 JIT 的对照程序。
-前五组对比末尾指令和寄存器，REF 检查输入规模和全部 10 项校验。
+前六组对比末尾指令和寄存器。fputest 还逐条比对 PC 和通用寄存器日志。
+REF 检查输入规模和全部 10 项校验。
 日志保存在 `build/jit-suite/`。其中的 `tests/jit.sh` 可单独运行，覆盖分支延迟槽、
 代码写入及其非缓存地址别名、CP0 Count 回绕和定时器中断挂起，并检查执行未支持的
-COP1 指令时 JIT 是否报错退出。
+BEQL 指令时 JIT 是否报错退出。

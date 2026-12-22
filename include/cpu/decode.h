@@ -38,9 +38,7 @@ struct decode_state_t {
     int nd, tf, cc1, cc2;
     int fs64, fd64, ft64;
   };
-#if CONFIG_INSTR_LOG
   Inst inst;
-#endif
 };
 
 typedef struct decode_state_t decode_state_t;

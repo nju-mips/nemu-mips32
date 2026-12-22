@@ -110,6 +110,21 @@ static bool sequential(emitter_t *e, Inst i, uint32_t pc) {
     if (i.rs) return false;
     x86_constant(e, i.rt, (uint32_t)i.uimm << 16);
     return true;
+  case 0x11:
+    switch (i.fmt) {
+    case 0: case 3: // mfc1, mfhc1
+    case 4: case 7: // mtc1, mthc1
+      if (i.val & 0x7ff) return false;
+      x86_fpu_transfer(e, pc, i.rt, i.fs | (i.fmt & 1), i.fmt & 4);
+      return true;
+    case FPU_FMT_S:
+    case FPU_FMT_D:
+      if (i.func != 6 || i.ft) return false;
+      if (i.fmt == FPU_FMT_D && ((i.fs | i.fd) & 1)) return false;
+      x86_fpu_move(e, pc, i.fd, i.fs, i.fmt == FPU_FMT_D);
+      return true;
+    default: return false;
+    }
   case 0x1c: return special2(e, i);
   case 0x1f: return special3(e, i);
   case 0x30: // ll and sc use the same memory semantics as exec/memory.h

@@ -28,7 +28,7 @@ check() {
     }' "$log"
 }
 
-for name in insttest intrtest extest tlbtest cputests; do
+for name in insttest intrtest extest tlbtest fputest cputests; do
   expected=1
   if [[ $name == cputests ]]; then
     expected=$(find ../nexus-am/tests/cputest -name '*.c' | wc -l)
@@ -51,6 +51,16 @@ for name in insttest intrtest extest tlbtest cputests; do
     grep -E '^(0x|\$)' "$out/$name.$suffix" >"$out/$name.$suffix.state"
   done
   diff -u "$out/$name."{interp,log}.state
+  if [[ $name == fputest ]]; then
+    # Force single-instruction blocks too. Compare every committed PC and
+    # register dump, including the exception vectors and branch delay slots.
+    for engine in nemu nemu-interpreter; do
+      timeout 30 "build/$engine" -c -e "${images[0]}" >"$out/$engine.fp" 2>&1
+      grep -q 'HIT GOOD TRAP' "$out/$engine.fp"
+      grep -E '^(0x|[$])' "$out/$engine.fp" >"$out/$engine.fp.state"
+    done
+    cmp "$out/"{nemu,nemu-interpreter}.fp.state
+  fi
 done
 
 check microbench 1

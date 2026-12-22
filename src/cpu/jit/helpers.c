@@ -1,7 +1,7 @@
 #include "internal.h"
 #if CONFIG_JIT
 #include <unistd.h>
-#include "cpu/mmu.h"
+#include "cpu/fpu.h"
 
 extern const char *regs[32];
 void clear_decode_cache(void);
@@ -21,8 +21,8 @@ void clear_decode_cache(void);
       return;                                                                  \
     }                                                                          \
   } while (0)
-#define vaddr_read jit_read
-#define vaddr_write jit_write
+#define vaddr_read cpu_read
+#define vaddr_write cpu_write
 #define clear_mmu_cache jit_flush_mmu
 #include "../exec/memory.h"
 #include "../exec/system.h"
@@ -51,6 +51,7 @@ static jit_helper_t cop0(Inst i) {
 jit_helper_t jit_select_helper(Inst i) {
   switch (i.op) {
   case 0:
+    if (i.func == 1) return fpu_decode(i);
     if (i.func == 12) return op_syscall;
     if (i.func == 13) return op_breakpoint;
     if (i.func == 15) return op_sync;
@@ -58,19 +59,11 @@ jit_helper_t jit_select_helper(Inst i) {
   case 1: return i.rt == 31 ? op_synci : NULL;
   case 0x10: return cop0(i);
   case 0x11:
-    switch (i.rs) {
-    case 0:
-    case 2:
-    case 3:
-    case 4:
-    case 6:
-    case 7:
-    case 8:
-    case 16:
-    case 17:
-    case 20: return NULL;
-    default: return reserved;
-    }
+  case 0x13:
+  case 0x31:
+  case 0x35:
+  case 0x39:
+  case 0x3d: return fpu_decode(i);
   case 0x06:
   case 0x16: return i.rt ? illegal_fields : NULL;
   case 0x1f:
@@ -98,7 +91,6 @@ jit_helper_t jit_select_helper(Inst i) {
   case 0x33: return op_pref;
   case 0x38: return op_sc;
   case 0x12:
-  case 0x13:
   case 0x18 ... 0x1b:
   case 0x1d:
   case 0x1e:

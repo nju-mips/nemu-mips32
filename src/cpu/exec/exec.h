@@ -25,16 +25,15 @@ make_entry() {
 
 #if CONFIG_INSTR_LOG
   instr_enqueue_instr(inst.val);
-  ON_CONFIG(DECODE_CACHE, ds->inst = inst);
 #endif
 
   const void *handler = decoder_get_handler(inst,
       special_table, special2_table, special3_table,
       bshfl_table, regimm_table, cop0_table_rs,
-      cop0_table_func, cop1_table_rs, cop1_table_rs_S,
-      cop1_table_rs_D, cop1_table_rs_W, opcode_table);
+      cop0_table_func, opcode_table);
 
 #if CONFIG_DECODE_CACHE
+  ds->inst = inst;
   decoder_set_state(ds, inst);
   ds->handler = handler;
 #endif

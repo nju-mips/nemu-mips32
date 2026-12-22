@@ -43,14 +43,15 @@ fi
 grep -Eq '^JIT stats native=[1-9][0-9]* helpers=[0-9]+ fetch_faults=' build/translated.log
 diff -u build/{interpreter,translated}.state
 
-# The reference accepts MFC1. The integer JIT must reject it without
-# any special runtime flags.
+# BEQL is supported only by the reference. JIT must reject it explicitly.
 mips-linux-gnu-as -EL -march=mips32 -o build/jit-unsupported.o <<'ASM'
 .set noreorder
 .text
 .globl _start
 _start:
-  mfc1 $t0, $f0
+  beql $zero, $zero, 1f
+  nop
+1:
   lui $t1, 0xb000
   sw $zero, 0($t1)
 ASM

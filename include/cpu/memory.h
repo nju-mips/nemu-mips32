@@ -5,6 +5,9 @@
 #include "cpu/reg.h"
 #include "cpu/mmu.h"
 
+uint32_t cpu_read(vaddr_t addr, int len);
+void cpu_write(vaddr_t addr, int len, uint32_t data);
+
 /*
  * FFFF FFFF -\
  *            +----- kernel mapped

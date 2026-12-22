@@ -33,20 +33,6 @@ make_exec_handler(exec_cop0) {
     goto *cop0_table_rs[GR_S];
   */
 }
-
-make_exec_handler(exec_cop1) {
-  panic("should not reach here !");
-  /*
-  if (GR_S == FPU_FMT_S)
-    goto *cop1_table_rs_S[ops->func];
-  else if (GR_S == FPU_FMT_D)
-    goto *cop1_table_rs_D[ops->func];
-  else if (GR_S == FPU_FMT_W)
-    goto *cop1_table_rs_W[ops->func];
-  else
-    goto *cop1_table_rs[GR_S];
-  */
-}
 #endif
 
 make_exec_handler(inv) {

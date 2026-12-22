@@ -18,7 +18,7 @@
 /* clang-format off */
 /* R-type */
 static const void *special_table[64] = {
-    /* 0x00 */ &&sll, &&movci, &&srl, &&sra,
+    /* 0x00 */ &&sll, &&fpu, &&srl, &&sra,
     /* 0x04 */ &&sllv, &&inv, &&srlv, &&srav,
     /* 0x08 */ &&jr, &&jalr, &&movz, &&movn,
     /* 0x0c */ &&syscall, &&breakpoint, &&inv, &&sync,
@@ -130,84 +130,13 @@ static const void *cop0_table_func[64] = {
     /* 0x3c */ &&inv,  &&inv,  &&inv,   &&inv,
 };
 
-static const void *cop1_table_rs[32] = {
-    /* 0x00 */ &&mfc1, &&inv, &&cfc1, &&mfhc1,
-    /* 0x04 */ &&mtc1, &&inv, &&ctc1, &&mthc1,
-    /* 0x08 */ &&bc1, &&inv, &&inv, &&inv,
-    /* 0x0c */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x10 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x14 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x18 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x1c */ &&inv, &&inv, &&inv, &&inv,
-};
-
-static const void *cop1_table_rs_S[64] = {
-    /* 0x00 */ &&add_s, &&sub_s, &&mul_s, &&div_s,
-    /* 0x04 */ &&sqrt_s, &&abs_s, &&mov_s, &&neg_s,
-    /* 0x08 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x0c */ &&inv, &&trunc_w_s, &&inv, &&inv,
-    /* 0x10 */ &&inv, &&movcf_s, &&movz_s, &&movn_s,
-    /* 0x14 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x18 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x1c */ &&inv, &&inv, &&inv, &&inv,
-
-    /* 0x20 */ &&inv, &&cvt_d_s, &&inv, &&inv,
-    /* 0x24 */ &&inv, &&cvt_w_s, &&inv, &&inv,
-    /* 0x28 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x2c */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x30 */ &&inv, &&c_un_s, &&c_eq_s, &&c_ueq_s,
-    /* 0x34 */ &&c_olt_s, &&c_ult_s, &&c_ole_s, &&c_ule_s,
-    /* 0x38 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x3c */ &&c_lt_s, &&inv, &&c_le_s, &&inv,
-};
-
-static const void *cop1_table_rs_D[64] = {
-    /* 0x00 */ &&add_d, &&sub_d, &&mul_d, &&div_d,
-    /* 0x04 */ &&sqrt_d, &&abs_d, &&mov_d, &&neg_d,
-    /* 0x08 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x0c */ &&inv, &&trunc_w_d, &&inv, &&inv,
-    /* 0x10 */ &&inv, &&movcf_d, &&movz_d, &&movn_d,
-    /* 0x14 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x18 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x1c */ &&inv, &&inv, &&inv, &&inv,
-
-    /* 0x20 */ &&cvt_s_d, &&inv, &&inv, &&inv,
-    /* 0x24 */ &&inv, &&cvt_w_d, &&inv, &&inv,
-    /* 0x28 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x2c */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x30 */ &&inv, &&c_un_d, &&c_eq_d, &&c_ueq_d,
-    /* 0x34 */ &&c_olt_d, &&c_ult_d, &&c_ole_d, &&c_ule_d,
-    /* 0x38 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x3c */ &&c_lt_d, &&inv, &&c_le_d, &&inv,
-};
-
-static const void *cop1_table_rs_W[64] = {
-    /* 0x00 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x04 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x08 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x0c */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x10 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x14 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x18 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x1c */ &&inv, &&inv, &&inv, &&inv,
-
-    /* 0x20 */ &&cvt_s_w, &&cvt_d_w, &&inv, &&inv,
-    /* 0x24 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x28 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x2c */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x30 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x34 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x38 */ &&inv, &&inv, &&inv, &&inv,
-    /* 0x3c */ &&inv, &&inv, &&inv, &&inv,
-};
-
 /* I-type */
 static const void *opcode_table[64] = {
     /* 0x00 */ &&exec_special, &&exec_regimm, &&j, &&jal,
     /* 0x04 */ &&beq, &&bne, &&blez, &&bgtz,
     /* 0x08 */ &&addi, &&addiu, &&slti, &&sltiu,
     /* 0x0c */ &&andi, &&ori, &&xori, &&lui,
-    /* 0x10 */ &&exec_cop0, &&exec_cop1, &&inv, &&inv,
+    /* 0x10 */ &&exec_cop0, &&fpu, &&inv, &&fpu,
     /* 0x14 */ &&beql, &&bnel, &&blezl, &&bgtzl,
     /* 0x18 */ &&inv, &&inv, &&inv, &&inv,
     /* 0x1c */ &&exec_special2, &&inv, &&inv, &&exec_special3,
@@ -215,9 +144,9 @@ static const void *opcode_table[64] = {
     /* 0x24 */ &&lbu, &&lhu, &&lwr, &&inv,
     /* 0x28 */ &&sb, &&sh, &&swl, &&sw,
     /* 0x2c */ &&inv, &&inv, &&swr, &&cache,
-    /* 0x30 */ &&ll, &&lwc1, &&inv, &&pref,
-    /* 0x34 */ &&inv, &&ldc1, &&inv, &&inv,
-    /* 0x38 */ &&sc, &&swc1, &&inv, &&inv,
-    /* 0x3c */ &&inv, &&sdc1, &&inv, &&inv,
+    /* 0x30 */ &&ll, &&fpu, &&inv, &&pref,
+    /* 0x34 */ &&inv, &&fpu, &&inv, &&inv,
+    /* 0x38 */ &&sc, &&fpu, &&inv, &&inv,
+    /* 0x3c */ &&inv, &&fpu, &&inv, &&inv,
 };
 

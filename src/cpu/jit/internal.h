@@ -2,7 +2,7 @@
 
 #include "cpu/jit.h"
 #if CONFIG_JIT
-#include "cpu/reg.h"
+#include "cpu/memory.h"
 
 #define KSEG0_BASE 0x80000000u
 enum {
@@ -25,11 +25,8 @@ enum jit_exit { NEXT, DELAY = 2, HELPER };
 typedef void (*jit_helper_t)(Inst);
 jit_helper_t jit_select_helper(Inst i);
 uint64_t jit_invoke(uint32_t pc, uint32_t bits, jit_helper_t helper);
-uint32_t jit_read(vaddr_t addr, int len);
-void jit_write(vaddr_t addr, int len, uint32_t data);
 void jit_flush_mmu(void);
 void jit_finish_instruction(void);
-void raise_exception(uint32_t exception);
 typedef uint64_t (*jit_entry_t)(void *, uint8_t *, jit_trace_t *, uint32_t,
                                 void **, uint32_t);
 typedef struct {
