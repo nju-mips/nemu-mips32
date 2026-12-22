@@ -1,17 +1,18 @@
 #include "x86.h"
-#if HAVE_BLOCK_JIT
+#if CONFIG_JIT
 
-// Only emit a complete instruction. Reserved fields, trapping operations,
-// and unsupported instructions must reach the interpreter unchanged.
-static bool special(emitter_t *e, Inst i) {
+// Reject unsupported encodings before emitting any partial instruction.
+static bool special(emitter_t *e, Inst i, uint32_t pc) {
   int d = i.rd, s = i.rs, t = i.rt;
   if (i.val == 0) return true;
   if (i.func < 8) {
     bool variable = i.func & 4;
     static const enum shift_op shifts[] = {[0] = SHL, [2] = SHR, [3] = SAR};
     unsigned kind = i.func & 3;
-    if (kind == 1 || (variable ? i.shamt : s)) return false;
-    x86_shift(e, shifts[kind], d, t, variable ? s : i.shamt, variable);
+    unsigned rotate = variable ? i.shamt : s;
+    if (kind == 1 || (rotate && (kind != 2 || rotate != 1))) return false;
+    x86_shift(e, rotate ? ROR : shifts[kind], d, t, variable ? s : i.shamt,
+              variable);
     return true;
   }
   if (i.shamt) return false;
@@ -26,11 +27,23 @@ static bool special(emitter_t *e, Inst i) {
     if (s || t) return false;
     x86_move(e, d, i.func == 0x10 ? REG_HI : REG_LO);
     return true;
+  case 0x11:
+  case 0x13: // mthi, mtlo
+    if (d || t) return false;
+    x86_move(e, i.func == 0x11 ? REG_HI : REG_LO, s);
+    return true;
   case 0x18:
   case 0x19: // mult, multu
     if (d) return false;
-    x86_mult(e, s, t, i.func == 0x18);
+    x86_mult(e, s, t, i.func == 0x18, 0);
     return true;
+  case 0x1a:
+  case 0x1b:
+    if (d) return false;
+    x86_div(e, s, t, i.func == 0x1a);
+    return true;
+  case 0x20:
+  case 0x22: x86_checked(e, pc, d, s, t, false, i.func == 0x22); return true;
   case 0x21: op = ADD; break; // addu
   case 0x23: op = SUB; break; // subu
   case 0x24: op = AND; break;
@@ -45,10 +58,51 @@ static bool special(emitter_t *e, Inst i) {
   return true;
 }
 
+static bool special2(emitter_t *e, Inst i) {
+  if (i.shamt) return false;
+  switch (i.func) {
+  case 0:
+  case 1:
+  case 4:
+  case 5: // madd[u], msub[u]
+    if (i.rd) return false;
+    x86_mult(e, i.rs, i.rt, !(i.func & 1), i.func < 4 ? 1 : -1);
+    return true;
+  case 2: x86_alu(e, MUL, i.rd, i.rs, i.rt); return true;
+  case 32:
+  case 33: x86_count_leading(e, i.rd, i.rs, i.func == 33); return true;
+  default: return false;
+  }
+}
+
+static bool special3(emitter_t *e, Inst i) {
+  int shift = i.shamt;
+  switch (i.func) {
+  case 0: // ext
+    x86_extract(e, i.rt, i.rs, shift, UINT32_MAX >> (31 - i.rd));
+    return true;
+  case 4: // ins
+    if (shift > i.rd) return false;
+    x86_insert(e, i.rt, i.rs, shift,
+               (UINT32_MAX >> (31 - i.rd)) & (UINT32_MAX << shift));
+    return true;
+  case 32:
+    if (shift == 2)
+      x86_wsbh(e, i.rd, i.rt);
+    else if (shift == 16 || shift == 24)
+      x86_extend(e, i.rd, i.rt, shift == 16 ? 1 : 2);
+    else
+      return false;
+    return true;
+  default: return false;
+  }
+}
+
 static bool sequential(emitter_t *e, Inst i, uint32_t pc) {
   static const enum alu_op immediate[] = {ADD, SLT, SLTU, AND, OR, XOR};
   switch (i.op) {
-  case 0: return special(e, i);
+  case 0: return special(e, i, pc);
+  case 8: x86_checked(e, pc, i.rt, i.rs, i.simm, true, false); return true;
   case 0x09 ... 0x0e: // addiu, slti, sltiu, andi, ori, xori
     x86_imm(e, immediate[i.op - 9], i.rt, i.rs, i.op >= 0x0c ? i.uimm : i.simm);
     return true;
@@ -56,9 +110,12 @@ static bool sequential(emitter_t *e, Inst i, uint32_t pc) {
     if (i.rs) return false;
     x86_constant(e, i.rt, (uint32_t)i.uimm << 16);
     return true;
-  case 0x1c: // SPECIAL2 mul
-    if (i.func != 2 || i.shamt) return false;
-    x86_alu(e, MUL, i.rd, i.rs, i.rt);
+  case 0x1c: return special2(e, i);
+  case 0x1f: return special3(e, i);
+  case 0x30: // ll and sc use the same memory semantics as exec/memory.h
+  case 0x38:
+    x86_memory(e, pc, i.rs, i.simm, i.rt, 4, i.op == 0x38, false);
+    if (i.op == 0x38) x86_constant(e, i.rt, 1);
     return true;
   case 0x20:
   case 0x21:
@@ -75,8 +132,8 @@ static bool sequential(emitter_t *e, Inst i, uint32_t pc) {
   }
 }
 
-// The caller has verified that the delay slot is a NOP. Otherwise the
-// interpreter handles both instructions, including any BD exception.
+// Fuse a known NOP only when interrupts are disabled. Otherwise return
+// to the dispatcher with the branch target and delay-slot state intact.
 static bool branch(emitter_t *e, Inst i, uint32_t pc) {
   uint32_t next = pc + 8;
   enum condition cond;
@@ -90,9 +147,10 @@ static bool branch(emitter_t *e, Inst i, uint32_t pc) {
       return false;
     x86_jump_reg(e, next, i.rs);
     return true;
-  case 1: // bltz, bgez
-    if (i.rt > 1) return false;
-    cond = i.rt ? GE : LT;
+  case 1: // bltz, bgez, bltzal, bgezal
+    if (i.rt & ~0x11) return false;
+    if (i.rt & 0x10) x86_constant(e, R_ra, next);
+    cond = (i.rt & 1) ? GE : LT;
     break;
   case 2:
   case 3: // j, jal
@@ -115,15 +173,25 @@ static bool branch(emitter_t *e, Inst i, uint32_t pc) {
   return true;
 }
 
-uint32_t jit_translate(emitter_t *e, const uint8_t *ram) {
+// Raise the diagnostic only when execution reaches the instruction.
+// Translation may have looked ahead past a fault or a write to code.
+static void unsupported(Inst i) {
+  eprintf("JIT unsupported instruction at pc=%08x instr=%08x\n", cpu.pc, i.val);
+  exit(EXIT_FAILURE);
+}
+
+uint32_t jit_translate(emitter_t *e, const jit_cache_t *cache) {
   uint32_t pc = e->start;
-  for (unsigned n = 0; n < MAX_INSNS && direct(pc); n++, pc += 4) {
-    Inst i = fetch(ram, pc);
+  unsigned limit = e->single ? 1 : MAX_INSNS;
+  for (unsigned n = 0; n < limit && (e->single || direct(pc)); n++, pc += 4) {
+    if (!e->single) e->inst = fetch(cache, pc);
+    Inst i = e->inst;
     if (sequential(e, i, pc)) continue;
-    if (direct(pc + 4) && !fetch(ram, pc + 4).val && branch(e, i, pc))
-      return pc + 8;
-    x86_fallback(e, pc);
-    return pc;
+    e->delay = e->single || !direct(pc + 4) || fetch(cache, pc + 4).val;
+    if (branch(e, i, pc)) return pc + (e->delay ? 4 : 8);
+    jit_helper_t helper = jit_select_helper(i);
+    x86_helper(e, pc, helper ? helper : unsupported);
+    return pc + 4;
   }
   x86_jump(e, pc, pc);
   return pc;

@@ -1,4 +1,5 @@
 #include "device.h"
+#include "cpu/jit.h"
 
 // block ram
 #define BRAM_SIZE (1024 * 1024)
@@ -17,6 +18,7 @@ static uint32_t bram_read(paddr_t addr, int len) {
 
 static void bram_write(paddr_t addr, int len, uint32_t data) {
   check_ioaddr(addr, len, BRAM_SIZE, "bram.write");
+  jit_invalidate(CONFIG_BRAM_BASE + addr);
   memcpy((void *)bram + addr, &data, len);
 }
 

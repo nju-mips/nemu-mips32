@@ -1,17 +1,13 @@
 #pragma once
 
-#include <stdbool.h>
 #include <stdint.h>
 
-#if CONFIG_JIT && defined(__linux__) && defined(__x86_64__) &&                 \
-    !defined(__ILP32__)
-#define HAVE_BLOCK_JIT 1
-bool jit_begin(uint64_t steps);
-void jit_run(void);
+#if CONFIG_JIT
+#if !defined(__linux__) || !defined(__x86_64__) || defined(__ILP32__)
+#error "CONFIG_JIT requires a Linux x86-64 host"
+#endif
+void jit_exec(uint64_t steps);
 void jit_invalidate(uint32_t offset);
 #else
-#define HAVE_BLOCK_JIT 0
-static inline bool jit_begin(uint64_t steps) { return false; }
-static inline void jit_run(void) {}
 static inline void jit_invalidate(uint32_t offset) {}
 #endif

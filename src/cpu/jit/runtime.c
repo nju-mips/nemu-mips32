@@ -1,17 +1,19 @@
 #include "internal.h"
-#if HAVE_BLOCK_JIT
+#if CONFIG_JIT
 #include "x86.h"
 
 static jit_cache_t cache;
+static struct {
+  uint64_t native, helpers, fetch_faults;
+} stats;
 
-void jit_invalidate(uint32_t offset) {
-  if (cache.ram && offset < RAM_SIZE && cache.trace.code[offset >> LINE_SHIFT])
-    jit_cache_reset(&cache);
+static void report(void) {
+  eprintf("JIT stats native=%lu helpers=%lu fetch_faults=%lu\n",
+          stats.native, stats.helpers, stats.fetch_faults);
 }
 
-bool jit_begin(uint64_t steps) {
-  return work_mode == MODE_BATCH && steps == UINT64_MAX &&
-         !getenv("NEMU_INTERPRET") && jit_cache_init(&cache);
+void jit_invalidate(uint32_t offset) {
+  if (cache.ram && cache.trace.code[code_line(offset)]) jit_cache_reset(&cache);
 }
 
 // Reconstruct the instruction queue only on exit. A faulting memory
@@ -33,40 +35,120 @@ void jit_replay(jit_cache_t *cache, uint32_t stop) {
   while (n) {
     uint32_t pc = last[--n];
     instr_enqueue_pc(pc);
-    instr_enqueue_instr(fetch(cache->ram, pc).val);
+    instr_enqueue_instr(fetch(cache, pc).val);
   }
   trace->history[trace->cursor] = 0;
 #endif
 }
 
-static void update_timer(jit_trace_t *trace) {
+static void retire_chain(jit_trace_t *trace) {
+  stats.native += trace->retired;
 #if CONFIG_INTR
   // Match check_intrs(), including a Compare match across Count wraparound.
   uint32_t distance = cpu.cp0.compare - cpu.cp0.count[0];
   uint64_t next_match = distance ? distance : (1ULL << 32);
   if (trace->retired >= next_match) nemu_set_irq(7, 1);
   cpu.cp0.count[0] += trace->retired;
-  trace->retired = 0;
 #endif
+  trace->retired = 0;
 }
 
-void jit_run(void) {
-  if (cpu.is_delayslot || cpu.cp0.status.IE || cpu.has_exception ||
-      !direct(cpu.pc))
-    return;
+// A tail call leaves the code cache before a helper can invalidate it.
+uint64_t jit_invoke(uint32_t pc, uint32_t bits, jit_helper_t helper) {
+  retire_chain(&cache.trace);
+  jit_replay(&cache, pc);
+  cpu.pc = pc;
+  ON_CONFIG(INSTR_LOG, instr_enqueue_pc(pc));
+  ON_CONFIG(INSTR_LOG, instr_enqueue_instr(bits));
+  stats.helpers++;
+  helper((Inst){.val = bits});
+  return ((uint64_t)HELPER << 32) | pc;
+}
 
+static void finish_step(uint32_t next, enum jit_exit reason) {
+  if (!cpu.has_exception) {
+    if (reason == DELAY) {
+      cpu.is_delayslot = true;
+      cpu.pc = next;
+    } else if (cpu.is_delayslot) {
+      cpu.is_delayslot = false;
+      cpu.pc = cpu.br_target;
+    } else {
+      cpu.pc = next;
+    }
+  }
+  jit_finish_instruction();
+}
+
+static uint64_t execute(jit_entry_t entry) {
   cpu.gpr[0] = 0;
+  return entry((uint8_t *)&cpu + REG_BIAS, cache.ram, &cache.trace, 0,
+               cache.targets, cache.trace.cursor);
+}
+
+// IE requires an interrupt check at every boundary. Delay slots need
+// precise EPC/BD and mapped fetches need a fresh TLB lookup.
+static void single_step(void) {
+  Inst i = {0};
+  if (cpu.pc & 3) {
+    cpu.cp0.badvaddr = cpu.pc;
+    raise_exception(EXC_AdEL);
+  } else {
+    i.val = jit_read(cpu.pc, 4);
+  }
+  if (cpu.has_exception) {
+    ON_CONFIG(INSTR_LOG, instr_enqueue_pc(cpu.pc));
+    stats.fetch_faults++;
+    jit_finish_instruction();
+    return;
+  }
+
+  uint64_t result = execute(jit_step_lookup(&cache, cpu.pc, i));
+  enum jit_exit reason = result >> 32;
+  if (reason != HELPER) {
+    ON_CONFIG(INSTR_LOG, instr_enqueue_pc(cpu.pc));
+    ON_CONFIG(INSTR_LOG, instr_enqueue_instr(i.val));
+    stats.native++;
+  }
+  finish_step((uint32_t)result + (reason == HELPER ? 4 : 0), reason);
+}
+
+static void run_chain(void) {
   do {
-    jit_entry_t entry = jit_lookup(&cache, cpu.pc);
-    uint64_t result = entry((uint8_t *)&cpu + REG_BIAS, cache.ram, &cache.trace,
-                            0, cache.targets, cache.trace.cursor);
-    update_timer(&cache.trace);
-    cpu.pc = (uint32_t)result;
-    if (result >> 32) {
-      jit_replay(&cache, cpu.pc);
+    uint64_t result = execute(jit_lookup(&cache, cpu.pc));
+    enum jit_exit reason = result >> 32;
+    if (reason == HELPER) {
+      finish_step(cpu.pc + 4, HELPER);
       return;
+    }
+    retire_chain(&cache.trace);
+    cpu.pc = (uint32_t)result;
+    if (reason == DELAY) {
+      cpu.is_delayslot = true;
+      break;
     }
   } while (direct(cpu.pc));
   jit_replay(&cache, 0);
+}
+
+void jit_exec(uint64_t steps) {
+  if (!cache.ram) {
+    if (!jit_cache_init(&cache)) {
+      eprintf("JIT initialization failed: check RAM layout and executable mappings\n");
+      exit(EXIT_FAILURE);
+    }
+    if (getenv("NEMU_JIT_STATS")) atexit(report);
+  }
+
+  // Bounded execution, logging and debugging require one guest instruction
+  // per iteration. Both paths execute generated code.
+  bool batch = work_mode == MODE_BATCH && steps == UINT64_MAX;
+  while (steps && nemu_state == NEMU_RUNNING) {
+    if (batch && !cpu.is_delayslot && !cpu.cp0.status.IE && direct(cpu.pc))
+      run_chain();
+    else
+      single_step();
+    if (!batch) steps--;
+  }
 }
 #endif

@@ -65,15 +65,15 @@ config DECODE_CACHE
   bool "Cache decode results"
 
 config JIT
-  bool "Enable x86-64 JIT for batch execution"
+  bool "Use the x86-64 JIT instead of the interpreter"
   default n
   depends on (MARCH_NOOP || MARCH_MIPS32_R1) && DELAYSLOT && DDR
   depends on !MMU_CACHE && !DECODE_CACHE
   depends on !INSTR_PERF && !ELF_PERF && !FUNCTION_TRACE_LOG
   help
-    Translate common MIPS32 integer instructions in directly mapped DDR
-    on Linux x86-64. Other hosts, debugging and unsupported operations
-    use the interpreter. Set NEMU_INTERPRET=1 to bypass translation.
+    Build the Linux x86-64 translator as the only CPU execution engine.
+    Unsupported instructions or initialization failures stop execution.
+    Leave this disabled to build the interpreter.
 
 endmenu
 

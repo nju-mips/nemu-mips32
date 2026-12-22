@@ -142,6 +142,18 @@ static ALWAYS_INLINE void vaddr_write(
   }
 }
 
+#if CONFIG_JIT
+uint32_t jit_read(vaddr_t addr, int len) {
+  return vaddr_read(addr, len);
+}
+
+void jit_write(vaddr_t addr, int len, uint32_t data) {
+  vaddr_write(addr, len, data);
+}
+
+void jit_flush_mmu(void) { clear_mmu_cache(); }
+#endif
+
 void raise_exception(uint32_t exception) {
   int code = exception & 0xFFFF;
   int extra = exception >> 16;
@@ -268,6 +280,25 @@ static ALWAYS_INLINE void check_intrs() {
 }
 #endif
 
+#if CONFIG_EXCEPTION || CONFIG_INTR
+static ALWAYS_INLINE void finish_instruction(void) {
+  if (!cpu.has_exception) check_intrs();
+  if (cpu.has_exception) {
+    cpu.has_exception = false;
+    cpu.pc = cpu.br_target;
+  }
+}
+#endif
+
+#if CONFIG_JIT
+void jit_finish_instruction(void) {
+#if CONFIG_INSTR_LOG
+  if (work_mode == MODE_LOG) kdbg_print_registers();
+#endif
+  finish_instruction();
+}
+#endif
+
 void nemu_epilogue() {
 #if CONFIG_MMU_CACHE_PERF
   printf("mmu_cache: %lu/%lu = %lf\n", mmu_cache_hit,
@@ -327,6 +358,7 @@ void nemu_exit() {
   exit(0);
 }
 
+#if !CONFIG_JIT
 ALWAYS_INLINE const void *decoder_get_handler(Inst inst,
     const void *special_table[64],
     const void *special2_table[64],
@@ -444,6 +476,8 @@ Handler:
   return;
 }
 
+#endif
+
 /* Simulate how the CPU works. */
 void cpu_exec(uint64_t n) {
   if (work_mode == MODE_GDB && nemu_state != NEMU_END) {
@@ -461,16 +495,16 @@ void cpu_exec(uint64_t n) {
   }
 
   nemu_state = NEMU_RUNNING;
+#if CONFIG_JIT
+  jit_exec(n);
+#else
   ON_CONFIG(INSTR_LOG,
       bool nemu_needs_commit = work_mode == MODE_LOG);
   ON_CONFIG(INSTR_PERF, instrperf_start());
   ON_CONFIG(DECODE_CACHE,
       decode_state_t *ds = decode_cache_fetch(cpu.pc));
 
-  bool use_jit = jit_begin(n);
   for (; n > 0; n--) {
-    if (use_jit) jit_run();
-
     /* local variables */
     Inst inst;
 
@@ -503,17 +537,13 @@ void cpu_exec(uint64_t n) {
 #endif
 
 #if CONFIG_EXCEPTION || CONFIG_INTR
-    if (!cpu.has_exception) check_intrs(); /* soft intr */
-
-    if (cpu.has_exception) {
-      cpu.has_exception = false;
-      cpu.pc = cpu.br_target;
-    }
+    finish_instruction();
 #endif
 
     if (nemu_state != NEMU_RUNNING) { break; }
   }
 
+#endif
   if (nemu_state == NEMU_RUNNING) {
     nemu_state = NEMU_STOP;
   }
