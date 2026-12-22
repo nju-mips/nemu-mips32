@@ -26,6 +26,7 @@ void clear_decode_cache(void);
 #define clear_mmu_cache jit_flush_mmu
 #include "../exec/memory.h"
 #include "../exec/system.h"
+#include "../exec/trap.h"
 
 static void reserved(Inst inst) { raise_exception(EXC_RI); }
 static void illegal_fields(Inst inst) {
@@ -55,8 +56,26 @@ jit_helper_t jit_select_helper(Inst i) {
     if (i.func == 12) return op_syscall;
     if (i.func == 13) return op_breakpoint;
     if (i.func == 15) return op_sync;
-    return NULL;
-  case 1: return i.rt == 31 ? op_synci : NULL;
+    switch (i.func) {
+    case 0x30: return op_tge;
+    case 0x31: return op_tgeu;
+    case 0x32: return op_tlt;
+    case 0x33: return op_tltu;
+    case 0x34: return op_teq;
+    case 0x36: return op_tne;
+    default: return NULL;
+    }
+  case 1:
+    switch (i.rt) {
+    case 8: return op_tgei;
+    case 9: return op_tgeiu;
+    case 10: return op_tlti;
+    case 11: return op_tltiu;
+    case 12: return op_teqi;
+    case 14: return op_tnei;
+    case 31: return op_synci;
+    default: return NULL;
+    }
   case 0x10: return cop0(i);
   case 0x11:
   case 0x13:
