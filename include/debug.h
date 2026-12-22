@@ -18,6 +18,7 @@ extern void dump_syscall(
 void init_nemu_dylib();
 void diff_with_nemu();
 
+#define INSTR_QUEUE_SIZE 20
 extern void instr_enqueue_pc(uint32_t pc);
 extern void instr_enqueue_instr(uint32_t pc);
 extern void kdbg_print_instr_queue(void);

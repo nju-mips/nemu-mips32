@@ -1,4 +1,5 @@
 #include "device.h"
+#include "cpu/jit.h"
 
 #define DDR_SIZE (256 * 1024 * 1024) // 0x08000000
 
@@ -18,6 +19,7 @@ static uint32_t ddr_read(paddr_t addr, int len) {
 
 static void ddr_write(paddr_t addr, int len, uint32_t data) {
   check_ioaddr(addr, len, DDR_SIZE, "ddr.write");
+  jit_invalidate(addr);
   memcpy((uint8_t *)ddr + addr, &data, len);
 }
 

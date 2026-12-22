@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "cpu/decode.h"
+#include "cpu/jit.h"
 #include "cpu/memory.h"
 #include "cpu/mmu.h"
 #include "debug.h"
@@ -466,7 +467,10 @@ void cpu_exec(uint64_t n) {
   ON_CONFIG(DECODE_CACHE,
       decode_state_t *ds = decode_cache_fetch(cpu.pc));
 
+  bool use_jit = jit_begin(n);
   for (; n > 0; n--) {
+    if (use_jit) jit_run();
+
     /* local variables */
     Inst inst;
 
