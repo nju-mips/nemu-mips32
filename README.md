@@ -57,21 +57,18 @@ MIPS32-NPC中的内存映射定义如下（来自nexus-am/am/arch/mips32-npc/REA
 ## 可选的 x86-64 JIT
 
 `CONFIG_JIT` 默认关闭。在 Linux x86-64 上运行 `make menuconfig`，进入
-`NEMU-MIPS32 features`，勾选 `Enable x86-64 JIT for batch execution`，保存后重新运行 `make`。
-使用 MMU 缓存、译码缓存、指令或 ELF 性能统计、函数跟踪时该选项不可用。
+`NEMU-MIPS32 features`，勾选 `Use the x86-64 JIT instead of the interpreter`，
+保存后重新运行 `make`。使用 MMU 缓存、译码缓存、指令或 ELF 性能统计、函数跟踪时该选项不可用。
 
-JIT 在批处理模式下翻译 KSEG0 DDR 中的常用整数指令。设备访问、非对齐访存、
-非空延迟槽分支和未支持的指令交给解释器。写入已翻译的代码会清空缓存。
-当客户程序设置 Status.IE 时，模拟器切回解释器。单步、GDB、差分测试和逐指令日志也使用解释器。
+编译时只选择一个 CPU 执行引擎。启用 JIT 后，`make run-xxx` 直接运行翻译代码。
+初始化失败或执行到未支持的指令时，模拟器报错并以非零状态退出。
+要使用解释器，请关闭 `CONFIG_JIT` 后重新编译。
 
-开启 JIT 后，可以用同一个 ELF 对比两条执行路径。设置 `NEMU_JIT_LOG=1` 可查看每次翻译的地址范围和生成的代码大小。
+JIT 可翻译 KSEG0 和 KSEG1 中的 DDR 和 BRAM 代码。写入已翻译的代码会使缓存失效。
+开启中断、执行非空延迟槽或通过 TLB 取指时，JIT 使用单指令翻译块。
+GDB、差分测试和逐条日志同样使用单指令翻译块。
 
-```sh
-NEMU_JIT_LOG=1 build/nemu -b -e image.elf
-NEMU_INTERPRET=1 build/nemu -b -e image.elf
-```
-
-### 回归测试
+### 运行和验证
 
 将 [mipstest](https://github.com/nju-mips/mipstest) 和
 [nexus-am](https://github.com/nju-mips/nexus-am) 放在本仓库的同级目录。
@@ -81,7 +78,6 @@ NEMU_INTERPRET=1 build/nemu -b -e image.elf
 ```sh
 make interrupt_jit_defconfig
 make -j8
-tests/jit.sh
 make run-insttest
 make run-intrtest
 make run-extest
@@ -90,8 +86,20 @@ make run-cputests
 make run-microbench INPUT=REF
 ```
 
-`tests/jit.sh` 检查是否实际生成了翻译块，并对比两条执行路径的寄存器和末尾指令记录。
-用例覆盖分支延迟槽、代码写入及其非缓存地址别名、CP0 Count 回绕和定时器中断挂起。
-
 每个用例都应打印 `HIT GOOD TRAP`。遇到 `BAD TRAP` 时进程也可能返回零。
 切换 MicroBench 输入规模前先执行 `make clean-microbench`，避免复用旧镜像。
+
+可选的 `NEMU_JIT_LOG=1` 输出翻译块地址和代码大小，`NEMU_JIT_STATS=1` 输出执行统计。
+两者只控制日志。
+
+| 字段 | 含义 |
+| --- | --- |
+| `native` | 生成的 x86-64 代码执行的客户指令数，包含合并执行的空延迟槽 |
+| `helpers` | 翻译块调用 C 辅助函数的次数，包括 CP0、TLB、异常和访存慢路径 |
+| `fetch_faults` | 取指阶段触发的异常次数，此时尚未执行客户指令 |
+
+`tests/jit-suite.sh` 运行上述测试，并在独立目录编译一份关闭 JIT 的对照程序。
+前五组对比末尾指令和寄存器，REF 检查输入规模和全部 10 项校验。
+日志保存在 `build/jit-suite/`。其中的 `tests/jit.sh` 可单独运行，覆盖分支延迟槽、
+代码写入及其非缓存地址别名、CP0 Count 回绕和定时器中断挂起，并检查执行未支持的
+COP1 指令时 JIT 是否报错退出。
