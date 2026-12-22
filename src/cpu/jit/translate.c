@@ -132,6 +132,11 @@ static bool sequential(emitter_t *e, Inst i, uint32_t pc) {
     x86_memory(e, pc, i.rs, i.simm, i.rt, 4, i.op == 0x38, false);
     if (i.op == 0x38) x86_constant(e, i.rt, 1);
     return true;
+  case 0x22: // lwl at byte 3 and lwr at byte 0 read a complete word.
+  case 0x26: // Other offsets need the original instruction's merge semantics.
+    x86_memory(e, pc, i.rs, i.simm - (i.op == 0x22 ? 3 : 0), i.rt, 4,
+               false, false);
+    return true;
   case 0x20:
   case 0x21:
   case 0x23: // lb, lh, lw

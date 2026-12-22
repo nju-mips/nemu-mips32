@@ -8,8 +8,8 @@ static struct {
 } stats;
 
 static void report(void) {
-  eprintf("JIT stats native=%lu helpers=%lu fetch_faults=%lu\n",
-          stats.native, stats.helpers, stats.fetch_faults);
+  eprintf("JIT stats native=%lu helpers=%lu fetch_faults=%lu\n", stats.native,
+          stats.helpers, stats.fetch_faults);
 }
 
 void jit_invalidate(uint32_t offset) {
@@ -88,8 +88,8 @@ static void finish_step(uint32_t next, enum jit_exit reason) {
 
 static uint64_t execute(jit_entry_t entry) {
   cpu.gpr[0] = 0;
-  return entry((uint8_t *)&cpu + REG_BIAS, cache.ram, &cache.trace, 0,
-               cache.targets, cache.trace.cursor);
+  return cache.enter((uint8_t *)&cpu + REG_BIAS, cache.ram, &cache.trace, entry,
+                     cache.targets, cache.trace.cursor);
 }
 
 // IE requires an interrupt check at every boundary. Delay slots need
@@ -136,7 +136,8 @@ static void run_chain(void) {
 void jit_exec(uint64_t steps) {
   if (!cache.ram) {
     if (!jit_cache_init(&cache)) {
-      eprintf("JIT initialization failed: check RAM layout and executable mappings\n");
+      eprintf("JIT initialization failed: check RAM layout and executable "
+              "mappings\n");
       exit(EXIT_FAILURE);
     }
     if (getenv("NEMU_JIT_STATS")) atexit(report);

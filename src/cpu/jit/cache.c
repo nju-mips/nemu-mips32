@@ -35,11 +35,11 @@ void jit_cache_reset(jit_cache_t *cache) {
   memset(cache->blocks, 0, sizeof cache->blocks);
   memset(&cache->trace, 0, sizeof cache->trace);
   // All empty jump slots share a stub returning the incoming guest PC.
-  emitter_t stub = {.out = cache->rw, .limit = cache->rw + CODE_SIZE};
-  x86_return(&stub);
+  emitter_t stub = {
+      .cache = cache, .out = cache->rw, .limit = cache->rw + CODE_SIZE};
+  x86_stubs(&stub);
   cache->next = stub.out;
-  for (unsigned j = 0; j < SLOTS; j++)
-    cache->targets[j] = cache->rx;
+  for (unsigned j = 0; j < SLOTS; j++) cache->targets[j] = cache->rx;
 }
 
 bool jit_cache_init(jit_cache_t *cache) {
@@ -69,14 +69,18 @@ jit_entry_t jit_lookup(jit_cache_t *cache, uint32_t pc) {
     jit_cache_reset(cache);
   }
 
-  emitter_t e = {
-      .start = pc, .out = cache->next, .limit = cache->next + BLOCK_RESERVE};
+  emitter_t e = {.cache = cache,
+                 .start = pc,
+                 .out = cache->next,
+                 .limit = cache->next + BLOCK_RESERVE};
   uint8_t *entry = x86_entry(&e);
   block->end = jit_translate(&e, cache);
+  x86_finish_memory(&e);
   block->pc = pc;
   block->entry = (jit_entry_t)(cache->rx + (entry - cache->rw));
   for (uint32_t p = pc; p < block->end; p += 4)
     cache->trace.code[code_line(p & 0x1fffffff)] = 1;
+  x86_link_block(cache, block);
   cache->targets[id] = cache->rx + (cache->next - cache->rw);
   if (getenv("NEMU_JIT_LOG"))
     eprintf("JIT %08x..%08x (%td bytes)\n", pc, block->end,
@@ -95,12 +99,14 @@ jit_entry_t jit_step_lookup(jit_cache_t *cache, uint32_t pc, Inst i) {
 
   if (cache->next - cache->rw > CODE_SIZE - BLOCK_RESERVE)
     jit_cache_reset(cache);
-  emitter_t e = {.start = pc,
+  emitter_t e = {.cache = cache,
+                 .start = pc,
                  .single = true,
                  .inst = i,
                  .out = cache->next,
                  .limit = cache->next + BLOCK_RESERVE};
   jit_translate(&e, cache);
+  x86_finish_memory(&e);
   cache->steps[id].pc = pc;
   cache->steps[id].bits = i.val;
   cache->steps[id].entry = (jit_entry_t)(cache->rx + (cache->next - cache->rw));

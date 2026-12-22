@@ -27,10 +27,11 @@ jit_helper_t jit_select_helper(Inst i);
 uint64_t jit_invoke(uint32_t pc, uint32_t bits, jit_helper_t helper);
 void jit_flush_mmu(void);
 void jit_finish_instruction(void);
-typedef uint64_t (*jit_entry_t)(void *, uint8_t *, jit_trace_t *, uint32_t,
+typedef void (*jit_entry_t)(void);
+typedef uint64_t (*jit_enter_t)(void *, uint8_t *, jit_trace_t *, jit_entry_t,
                                 void **, uint32_t);
 typedef struct {
-  uint32_t pc, end;
+  uint32_t pc, end, links;
   jit_entry_t entry;
 } jit_block_t;
 
@@ -41,6 +42,8 @@ typedef struct {
     jit_entry_t entry;
   } steps[4096];
   uint8_t *rw, *rx, *next;
+  jit_enter_t enter;
+  uint8_t *leave, *invoke;
   jit_trace_t trace;
   jit_block_t blocks[SLOTS];
   void *targets[SLOTS];

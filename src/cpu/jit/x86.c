@@ -2,23 +2,61 @@
 #if CONFIG_JIT
 
 // SysV AMD64: rdi = biased GPR base, rsi = DDR, rdx = trace,
-// ecx = scratch, r8 = jump table, r9b = history index. eax carries
-// the guest PC between blocks. Only the jump table supplies host PCs.
+// r8 = indirect jump table, r9b = history cursor, r10 = retired count.
+// eax and ecx are scratch. Only indirect jumps need the PC tag in eax.
 _Static_assert(offsetof(CPU_state, hi) == REG_HI * 4 &&
                    offsetof(CPU_state, lo) == REG_LO * 4,
                "register layout");
 _Static_assert(HISTORY_SIZE == 256, "cursor must wrap at 8 bits");
 _Static_assert(MAX_INSNS + 1 <= INT8_MAX, "retired count uses imm8");
 
-static void save_cursor(emitter_t *e) {
-  emit(0x44, 0x89, 0x8a);
-  imm(e, offsetof(jit_trace_t, cursor)); // save r9d
+// The entry stub runs once per chain, including single-step chains.
+// Both exits commit the same architectural state before returning to C.
+static void transfer_gprs(emitter_t *e, bool store) {
+  for (int r = 1; r < 32; r++) {
+    int h = host(r);
+    if (!h) continue;
+    if (h >= 8) emit(0x44);
+    emit(store ? 0x89 : 0x8b, 0x47 | ((h & 7) << 3), reg(r));
+  }
 }
 
-void x86_return(emitter_t *e) {
-  save_cursor(e);
-  emit(0xc3);
+static void leave(emitter_t *e) {
+  transfer_gprs(e, true);
+  emit(0x44, 0x89, 0x8a);
+  imm(e, offsetof(jit_trace_t, cursor));
+  emit(0x4c, 0x89, 0x92);
+  imm(e, offsetof(jit_trace_t, retired));
+  emit(0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b);
 }
+
+void x86_stubs(emitter_t *e) {
+  jit_cache_t *cache = e->cache;
+  cache->leave = e->out; // empty jump slots point here
+  leave(e);
+  emit(0xc3);
+
+  cache->invoke = e->out;
+  leave(e);
+  emit(0x89, 0xcf, 0x44, 0x89, 0xc6, 0x48, 0x89, 0xc2); // ecx,r8d,rax -> args
+  emit(0x48, 0xb8);
+  uintptr_t invoke = (uintptr_t)jit_invoke;
+  append(e, &invoke, sizeof invoke);
+  emit(0xff, 0xe0);
+
+  cache->enter = (jit_enter_t)(cache->rx + (e->out - cache->rw));
+  emit(0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57);
+  transfer_gprs(e, false);
+  emit(0x45, 0x31, 0xd2); // xor r10d,r10d: retired instruction count
+  emit(0xff, 0xe1);       // jmp rcx
+}
+
+static void jump_to(emitter_t *e, uint8_t *target) {
+  emit(0xe9);
+  imm(e, target - (e->out + 4));
+}
+
+static void x86_return(emitter_t *e) { jump_to(e, e->cache->leave); }
 
 uint8_t *x86_entry(emitter_t *e) {
   emit(0x3d); // cmp eax,expected_pc
@@ -43,11 +81,7 @@ uint8_t *x86_entry(emitter_t *e) {
 static void account(emitter_t *e, uint32_t end) {
   if (e->single) return;
   unsigned count = (end - e->start) / 4;
-  if (count) {
-    emit(0x48, 0x83, 0x82); // add qword [rdx+retired], imm8
-    imm(e, offsetof(jit_trace_t, retired));
-    emit(count);
-  }
+  if (count) emit(0x49, 0x83, 0xc2, count); // add r10, count
 }
 
 // Tail-call a specific operation chosen at translation time. Neither
@@ -55,17 +89,13 @@ static void account(emitter_t *e, uint32_t end) {
 void x86_helper(emitter_t *e, uint32_t pc, jit_helper_t fn) {
   assert(fn != NULL);
   account(e, pc);
-  save_cursor(e);
-  emit(0xbf);
-  imm(e, pc); // edi = guest PC
-  emit(0xbe);
-  imm(e, e->inst.val); // esi = instruction fields
-  emit(0x48, 0xba);    // rdx = operation
-  append(e, &fn, sizeof fn);
+  emit(0xb9);
+  imm(e, pc);
+  emit(0x41, 0xb8);
+  imm(e, e->inst.val);
   emit(0x48, 0xb8);
-  uintptr_t invoke = (uintptr_t)jit_invoke;
-  append(e, &invoke, sizeof invoke);
-  emit(0xff, 0xe0); // jmp rax
+  append(e, &fn, sizeof fn);
+  jump_to(e, e->cache->invoke);
 }
 
 // The branch decision precedes the delay slot. Save it before executing
@@ -79,15 +109,53 @@ static void delay_exit(emitter_t *e, uint32_t end) {
   x86_return(e);
 }
 
+// Each static edge has a cold exit stub followed by a link record in
+// the same code cache. Offsets are identical in the RW and RX mappings.
+// On a slot collision redirect old edges to their own stubs before reuse.
+typedef struct {
+  uint32_t next, pc, disp, stub;
+} edge_t;
+
+static void patch_edge(jit_cache_t *cache, jit_block_t *block, edge_t edge) {
+  uint32_t dest = edge.stub;
+  if (block->pc == edge.pc) dest = (uint8_t *)block->entry - cache->rx;
+  uint32_t rel = dest - (edge.disp + 4);
+  memcpy(cache->rw + edge.disp, &rel, sizeof rel);
+}
+
+void x86_link_block(jit_cache_t *cache, jit_block_t *block) {
+  for (uint32_t off = block->links; off;) {
+    edge_t edge;
+    memcpy(&edge, cache->rw + off, sizeof edge);
+    patch_edge(cache, block, edge);
+    off = edge.next;
+  }
+}
+
+static void link_exit(emitter_t *e, uint8_t *disp, uint32_t pc) {
+  jit_cache_t *cache = e->cache;
+  jit_block_t *block = &cache->blocks[slot(pc)];
+  edge_t edge = {block->links, pc, disp - cache->rw, e->out - cache->rw};
+  emit(0xb8);
+  imm(e, pc);
+  x86_return(e);
+  block->links = e->out - cache->rw;
+  append(e, &edge, sizeof edge);
+  patch_edge(cache, block, edge);
+}
+
 static void chain(emitter_t *e, uint32_t end, uint32_t pc) {
+  if (!e->delay && !e->single && direct(pc)) {
+    emit(0xe9);
+    imm(e, 0);
+    link_exit(e, e->out - 4, pc);
+    return;
+  }
   emit(0xb8);
   imm(e, pc);
   if (e->delay)
     delay_exit(e, end - 4);
-  else if (!e->single && direct(pc)) {
-    emit(0x41, 0xff, 0xa0); // jmp [r8+disp32]
-    imm(e, sizeof(void *) * slot(pc));
-  } else
+  else
     x86_return(e);
 }
 
@@ -113,11 +181,25 @@ void x86_branch(emitter_t *e, uint32_t end, uint32_t target,
   static const uint8_t jcc[] = {[EQ] = 0x74, [NE] = 0x75, [LT] = 0x7c,
                                 [GE] = 0x7d, [LE] = 0x7e, [GT] = 0x7f};
   account(e, end - (e->delay ? 4 : 0));
-  load(e, lhs);
-  if (rhs)
-    emit(0x3b, 0x47, reg(rhs));
-  else
-    emit(0x85, 0xc0); // test eax,eax
+  if (host(lhs))
+    operand(e, rhs ? 0x3b : 0x85, host(lhs), rhs ? rhs : lhs);
+  else if (!rhs) {
+    operand(e, 0x83, 7, lhs);
+    emit(0);
+  } else {
+    load(e, lhs);
+    operand(e, 0x3b, 0, rhs);
+  }
+  if (!e->delay && !e->single && direct(end) && direct(target)) {
+    emit(0x0f, jcc[cond] + 0x10);
+    imm(e, 0);
+    uint8_t *taken = e->out - 4;
+    emit(0xe9);
+    imm(e, 0);
+    link_exit(e, e->out - 4, end);
+    link_exit(e, taken, target);
+    return;
+  }
   emit(jcc[cond], 0);
   uint8_t *skip = e->out - 1;
   chain(e, end, end);
@@ -154,39 +236,5 @@ void x86_fpu_move(emitter_t *e, uint32_t pc, int dst, int src, bool wide) {
   require_cu1(e, pc);
   fpr_access(e, src, wide, false);
   fpr_access(e, dst, wide, true);
-}
-
-static void slow_memory_if_nonzero(emitter_t *e, uint32_t pc) {
-  emit(0x74, 0);
-  uint8_t *skip = e->out - 1;
-  x86_helper(e, pc, jit_select_helper(e->inst));
-  patch_skip(e, skip);
-}
-
-void x86_memory(emitter_t *e, uint32_t pc, int base, int offset, int data,
-                int width, bool store, bool sign_extend) {
-  load(e, base);
-  emit(0x05);
-  imm(e, offset - KSEG0_BASE);
-  emit(0xa9); // test alignment and bounds before indexing RAM
-  imm(e, ~(RAM_SIZE - 1u) | (width - 1));
-  slow_memory_if_nonzero(e, pc);
-  if (store) {
-    emit(0x89, 0xc1, 0xc1, 0xe9, LINE_SHIFT);
-    emit(0x80, 0xbc, 0x0a);
-    imm(e, offsetof(jit_trace_t, code));
-    emit(0);
-    slow_memory_if_nonzero(e,
-                           pc); // DDR write handler invalidates translated code
-    emit(0x8b, 0x4f, reg(data));
-    if (width == 2) emit(0x66);
-    emit(width == 1 ? 0x88 : 0x89, 0x0c, 0x06); // [rsi+rax] = cl/cx/ecx
-  } else {
-    if (width == 4)
-      emit(0x8b, 0x04, 0x06);
-    else
-      emit(0x0f, (sign_extend ? 0xbe : 0xb6) + width - 1, 0x04, 0x06);
-    save(e, data);
-  }
 }
 #endif

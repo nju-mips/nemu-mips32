@@ -6,9 +6,16 @@
 // instruction encodings and jump patching are private to the emitter.
 typedef struct {
   uint8_t *out, *limit;
+  jit_cache_t *cache;
   uint32_t start;
   bool single, delay;
   Inst inst;
+  unsigned nslow;
+  struct {
+    uint8_t *fault, *invalidate;
+    uint32_t pc;
+    Inst inst;
+  } slow[MAX_INSNS];
 } emitter_t;
 
 enum alu_op { ADD, SUB, AND, OR, XOR, NOR, SLT, SLTU, MUL };
@@ -16,7 +23,9 @@ enum shift_op { SHL, SHR, SAR, ROR };
 enum condition { EQ, NE, LT, GE, LE, GT };
 enum { REG_HI = 32, REG_LO, REG_BIAS = 64 };
 
-void x86_return(emitter_t *e);
+void x86_finish_memory(emitter_t *e);
+void x86_link_block(jit_cache_t *cache, jit_block_t *block);
+void x86_stubs(emitter_t *e);
 uint8_t *x86_entry(emitter_t *e);
 void x86_helper(emitter_t *e, uint32_t pc, jit_helper_t fn);
 void x86_jump(emitter_t *e, uint32_t end, uint32_t target);

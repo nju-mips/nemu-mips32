@@ -31,6 +31,45 @@ _start:
   jal   patch
   nop
   move  $a3, $v0
+  # Overlap the destination with the subtrahend and the shift count.
+  li    $v0, 9
+  li    $v1, 6
+  subu  $v1, $v0, $v1
+  sllv  $v1, $v0, $v1
+  li    $t0, 72
+  bne   $v1, $t0, fail
+  nop
+  # Store bpl through a cached base, then merge a load spanning two words.
+  move  $sp, $s0
+  li    $v1, 0x44332211
+  sw    $v1, 0($sp)
+  li    $v1, 0x55
+  sb    $v1, 4($sp)
+  lwl   $v0, 4($sp)
+  lwr   $v0, 1($sp)
+  li    $t0, 0x55443322
+  bne   $v0, $t0, fail
+  nop
+  lwl   $v1, 3($sp)
+  lwr   $v0, 0($sp)
+  bne   $v1, $v0, fail
+  nop
+
+  # Reuse two call sites whose targets collide in the block table.
+  li    $t0, 3
+  move  $t1, $zero
+calls:
+  jal   near_target
+  nop
+  jal   far_target
+  nop
+  addiu $t0, $t0, -1
+  bnez  $t0, calls
+  nop
+  li    $t0, 33
+  bne   $t1, $t0, fail
+  nop
+
   # Exercise chained branches and wrap the instruction history.
   # Cross Count wraparound and latch the timer IRQ with IE clear.
   li    $t5, -100
@@ -50,5 +89,22 @@ loop:
 .balign 64
 patch:
   addiu $v0, $zero, 1
+  jr    $ra
+  nop
+
+fail:
+  lui   $t4, 0xb000
+  li    $t5, 1
+  sw    $t5, 0($t4)
+
+.org 0x200
+near_target:
+  addiu $t1, $t1, 1
+  jr    $ra
+  nop
+
+.org 0x40200
+far_target:
+  addiu $t1, $t1, 10
   jr    $ra
   nop
