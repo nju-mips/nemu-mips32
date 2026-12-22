@@ -2,7 +2,7 @@
 #if CONFIG_JIT
 
 // SysV AMD64: rdi = biased GPR base, rsi = DDR, rdx = trace,
-// r8 = indirect jump table, r9b = history cursor, r10 = retired count.
+// r8d = block-local temporary, r9b = history cursor, r10 = retired count.
 // eax and ecx are scratch. Only indirect jumps need the PC tag in eax.
 _Static_assert(offsetof(CPU_state, hi) == REG_HI * 4 &&
                    offsetof(CPU_state, lo) == REG_LO * 4,
@@ -47,6 +47,7 @@ void x86_stubs(emitter_t *e) {
   cache->enter = (jit_enter_t)(cache->rx + (e->out - cache->rw));
   emit(0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57);
   transfer_gprs(e, false);
+  emit(0x45, 0x89, 0xc1); // mov r9d,r8d (history cursor)
   emit(0x45, 0x31, 0xd2); // xor r10d,r10d: retired instruction count
   emit(0xff, 0xe1);       // jmp rcx
 }
@@ -67,13 +68,18 @@ uint8_t *x86_entry(emitter_t *e) {
   patch_skip(e, skip);
 
   // The C dispatcher has already checked the PC.
+  assert(e->out - e->cache->next == TAG_BYTES);
   uint8_t *entry = e->out;
+  x86_history(e);
+  return entry;
+}
+
+void x86_history(emitter_t *e) {
 #if CONFIG_INSTR_LOG
   emit(0x41, 0xfe, 0xc1); // inc r9b
   emit(0x42, 0xc7, 0x04, 0x8a);
   imm(e, e->start); // history[cursor] = start
 #endif
-  return entry;
 }
 
 // end excludes instructions handled by a helper and includes any
@@ -146,6 +152,7 @@ static void link_exit(emitter_t *e, uint8_t *disp, uint32_t pc) {
 
 static void chain(emitter_t *e, uint32_t end, uint32_t pc) {
   if (!e->delay && !e->single && direct(pc)) {
+    avoid_crossing(e, 5);
     emit(0xe9);
     imm(e, 0);
     link_exit(e, e->out - 4, pc);
@@ -171,18 +178,98 @@ void x86_jump_reg(emitter_t *e, uint32_t end, int src) {
     delay_exit(e, end - 4);
     return;
   }
-  emit(0x89, 0xc1, 0xc1, 0xe9, 2, 0x81, 0xe1); // ecx = slot(eax)
-  imm(e, SLOTS - 1);
-  emit(0x41, 0xff, 0x24, 0xc8); // jmp [r8+rcx*8]
+  emit(0x89, 0xc1, 0x81, 0xe1); // ecx = 4 * slot(eax)
+  imm(e, (SLOTS - 1) << 2);
+  // The jump table is at a fixed offset from the trace pointer.
+  avoid_crossing(e, 7);
+  emit(0xff, 0xa4, 0x4a); // jmp [rdx+rcx*2+disp32]
+  imm(e, offsetof(jit_cache_t, targets) - offsetof(jit_cache_t, trace));
+}
+
+void x86_finish_exits(emitter_t *e) {
+  e->delay = false;
+  for (unsigned n = 0; n < e->nexits; n++) {
+    uint8_t *disp = e->exits[n].disp;
+    int32_t rel = e->out - (disp + 4);
+    memcpy(disp, &rel, sizeof rel);
+    uint32_t end = e->exits[n].end;
+#if CONFIG_INSTR_LOG
+    // Replace the full trace history entry with the executed prefix.
+    emit(0x42, 0xc7, 0x04, 0x8a);
+    imm(e, slot(e->start) | (((end - e->start) / 4) << 16));
+#endif
+    if (e->exits[n].predicate)
+      x86_constant(e, e->exits[n].predicate, e->exits[n].value);
+    x86_jump(e, end, e->exits[n].target);
+  }
+}
+
+static void branch_flags(emitter_t *e, uint32_t end, uint32_t target,
+                         uint8_t cc) {
+  if (e->loop) {
+    ptrdiff_t delta = e->loop - (e->out + 2);
+    if (delta >= INT8_MIN)
+      emit(cc, delta);
+    else {
+      emit(0x0f, cc + 0x10);
+      imm(e, e->loop - (e->out + 4));
+    }
+    chain(e, end, end);
+    return;
+  }
+  avoid_crossing(e, 6);
+  if (e->extend) {
+    emit(0x0f, cc + 0x10);
+    imm(e, 0);
+    unsigned n = e->nexits++;
+    e->exits[n].disp = e->out - 4;
+    e->exits[n].end = end;
+    e->exits[n].target = target;
+    return;
+  }
+  if (!e->delay && !e->single && direct(end) && direct(target)) {
+    emit(0x0f, cc + 0x10);
+    imm(e, 0);
+    uint8_t *taken = e->out - 4;
+    avoid_crossing(e, 5);
+    emit(0xe9);
+    imm(e, 0);
+    link_exit(e, e->out - 4, end);
+    link_exit(e, taken, target);
+    return;
+  }
+  emit(cc, 0);
+  uint8_t *skip = e->out - 1;
+  chain(e, end, end);
+  patch_skip(e, skip);
+  chain(e, end, target);
+}
+
+void x86_predicate_branch(emitter_t *e, uint32_t end, uint32_t target,
+                          bool is_unsigned, bool invert) {
+  unsigned count = (end - (e->delay ? 4 : 0) - e->start) / 4;
+  if (!e->extend)
+    emit(0x4d, 0x8d, 0x52, count); // LEA preserves flags while updating r10.
+  // SETcc, MOVZX and the SLT writeback all preserve CMP's flags.
+  branch_flags(e, end, target, (is_unsigned ? 0x72 : 0x7c) ^ invert);
 }
 
 void x86_branch(emitter_t *e, uint32_t end, uint32_t target,
                 enum condition cond, int lhs, int rhs) {
   static const uint8_t jcc[] = {[EQ] = 0x74, [NE] = 0x75, [LT] = 0x7c,
                                 [GE] = 0x7d, [LE] = 0x7e, [GT] = 0x7f};
-  account(e, end - (e->delay ? 4 : 0));
-  if (host(lhs))
+  bool forwarded = in_eax(e, lhs);
+  if (!e->extend) account(e, end - (e->delay ? 4 : 0));
+  if (!e->loop && !e->delay && !e->single) avoid_crossing(e, 9);
+  if (forwarded) {
+    if (rhs)
+      operand(e, 0x3b, 0, rhs);
+    else
+      emit(0x85, 0xc0);
+  } else if (host(lhs))
     operand(e, rhs ? 0x3b : 0x85, host(lhs), rhs ? rhs : lhs);
+  else if (host(rhs))
+    operand(e, 0x39, host(rhs), lhs);
   else if (!rhs) {
     operand(e, 0x83, 7, lhs);
     emit(0);
@@ -190,21 +277,7 @@ void x86_branch(emitter_t *e, uint32_t end, uint32_t target,
     load(e, lhs);
     operand(e, 0x3b, 0, rhs);
   }
-  if (!e->delay && !e->single && direct(end) && direct(target)) {
-    emit(0x0f, jcc[cond] + 0x10);
-    imm(e, 0);
-    uint8_t *taken = e->out - 4;
-    emit(0xe9);
-    imm(e, 0);
-    link_exit(e, e->out - 4, end);
-    link_exit(e, taken, target);
-    return;
-  }
-  emit(jcc[cond], 0);
-  uint8_t *skip = e->out - 1;
-  chain(e, end, end);
-  patch_skip(e, skip);
-  chain(e, end, target);
+  branch_flags(e, end, target, jcc[cond]);
 }
 
 // A translated block can be reused after Status.CU1 changes. Guard every

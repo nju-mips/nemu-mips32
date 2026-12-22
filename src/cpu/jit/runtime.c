@@ -13,7 +13,8 @@ static void report(void) {
 }
 
 void jit_invalidate(uint32_t offset) {
-  if (cache.ram && cache.trace.code[code_line(offset)]) jit_cache_reset(&cache);
+  if (cache.ram && cache.trace.code[code_line(offset)])
+    jit_cache_reset(&cache);
 }
 
 // Reconstruct the instruction queue only on exit. A faulting memory
@@ -25,8 +26,19 @@ void jit_replay(jit_cache_t *cache, uint32_t stop) {
   unsigned n = 0;
   for (unsigned j = 0; j < HISTORY_SIZE && n < INSTR_QUEUE_SIZE; j++) {
     uint32_t pc = trace->history[(trace->cursor - j) % HISTORY_SIZE];
-    if (!pc) break;
-    uint32_t end = (j || !stop) ? cache->blocks[slot(pc)].end : stop;
+    if (!pc)
+      break;
+    uint32_t end;
+    // Direct PCs have bit 31 set. A side exit instead records the
+    // cache slot and the length of the executed prefix.
+    _Static_assert(SLOTS == 65536, "history slot uses 16 bits");
+    if (!(pc >> 31)) {
+      unsigned count = pc >> 16;
+      pc = cache->blocks[pc & 0xffff].pc;
+      end = pc + count * 4;
+    } else {
+      end = (j || !stop) ? cache->blocks[slot(pc)].end : stop;
+    }
     while (end > pc && n < INSTR_QUEUE_SIZE) {
       end -= 4;
       last[n++] = end;
@@ -47,7 +59,8 @@ static void retire_chain(jit_trace_t *trace) {
   // Match check_intrs(), including a Compare match across Count wraparound.
   uint32_t distance = cpu.cp0.compare - cpu.cp0.count[0];
   uint64_t next_match = distance ? distance : (1ULL << 32);
-  if (trace->retired >= next_match) nemu_set_irq(7, 1);
+  if (trace->retired >= next_match)
+    nemu_set_irq(7, 1);
   cpu.cp0.count[0] += trace->retired;
 #endif
   trace->retired = 0;
@@ -86,10 +99,11 @@ static void finish_step(uint32_t next, enum jit_exit reason) {
   jit_finish_instruction();
 }
 
-static uint64_t execute(jit_entry_t entry) {
+static uint64_t execute(jit_entry_t entry, bool single) {
   cpu.gpr[0] = 0;
-  return cache.enter((uint8_t *)&cpu + REG_BIAS, cache.ram, &cache.trace, entry,
-                     cache.targets, cache.trace.cursor);
+  return cache.enter((uint8_t *)&cpu + REG_BIAS,
+                     single ? cache.ram : cache.window, &cache.trace, entry,
+                     cache.trace.cursor);
 }
 
 // IE requires an interrupt check at every boundary. Delay slots need
@@ -109,9 +123,10 @@ static void single_step(void) {
     return;
   }
 
-  uint64_t result = execute(jit_step_lookup(&cache, cpu.pc, i));
+  uint64_t result = execute(jit_step_lookup(&cache, cpu.pc, i), true);
   enum jit_exit reason = result >> 32;
-  if (reason == HELPER) return;
+  if (reason == HELPER)
+    return;
   ON_CONFIG(INSTR_LOG, instr_enqueue_pc(cpu.pc));
   ON_CONFIG(INSTR_LOG, instr_enqueue_instr(i.val));
   stats.native++;
@@ -120,9 +135,10 @@ static void single_step(void) {
 
 static void run_chain(void) {
   do {
-    uint64_t result = execute(jit_lookup(&cache, cpu.pc));
+    uint64_t result = execute(jit_lookup(&cache, cpu.pc), false);
     enum jit_exit reason = result >> 32;
-    if (reason == HELPER) return;
+    if (reason == HELPER)
+      return;
     retire_chain(&cache.trace);
     cpu.pc = (uint32_t)result;
     if (reason == DELAY) {
@@ -140,7 +156,8 @@ void jit_exec(uint64_t steps) {
               "mappings\n");
       exit(EXIT_FAILURE);
     }
-    if (getenv("NEMU_JIT_STATS")) atexit(report);
+    if (getenv("NEMU_JIT_STATS"))
+      atexit(report);
   }
 
   // Bounded execution, logging and debugging require one guest instruction
@@ -151,7 +168,8 @@ void jit_exec(uint64_t steps) {
       run_chain();
     else
       single_step();
-    if (!batch) steps--;
+    if (!batch)
+      steps--;
   }
 }
 #endif

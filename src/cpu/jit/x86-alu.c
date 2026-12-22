@@ -3,7 +3,15 @@
 
 void x86_constant(emitter_t *e, int dest, uint32_t value) {
   if (!dest) return;
-  operand(e, 0xc7, 0, dest);
+  if (host(dest)) {
+    if (!value) {
+      operand(e, 0x31, host(dest), dest);
+      return;
+    }
+    if (host(dest) >= 8) emit(0x41);
+    emit(0xb8 + (host(dest) & 7));
+  } else
+    operand(e, 0xc7, 0, dest);
   imm(e, value);
 }
 
@@ -28,6 +36,7 @@ void x86_cmov(emitter_t *e, int dest, int src, int test, bool nonzero) {
 }
 
 static void finish_alu(emitter_t *e, enum alu_op op, int dest) {
+  if (e->flags_only) return;
   if (op == SLT || op == SLTU) {
     emit(0x0f, op == SLTU ? 0x92 : 0x9c, 0xc0); // setb/setl al
     emit(0x0f, 0xb6, 0xc0);                     // movzx eax,al
@@ -47,7 +56,13 @@ void x86_imm(emitter_t *e, enum alu_op op, int dest, int src, uint32_t value) {
     return;
   }
   bool short_imm = (int32_t)value == (int8_t)value;
-  if (host(dest) && !compare_op(op)) {
+  if (op == ADD && dest != src && host(src)) {
+    int b = host(src), d = host(dest);
+    int rex = (d >= 8 ? 4 : 0) | (b >= 8);
+    if (rex) emit(0x40 | rex);
+    emit(0x8d, (short_imm ? 0x40 : 0x80) | ((d & 7) << 3) | (b & 7));
+    if ((b & 7) == 4) emit(0x24);
+  } else if ((host(dest) || dest == src) && !compare_op(op)) {
     x86_move(e, dest, src);
     operand(e, short_imm ? 0x83 : 0x81, group[op], dest);
   } else if (compare_op(op)) {
@@ -60,7 +75,7 @@ void x86_imm(emitter_t *e, enum alu_op op, int dest, int src, uint32_t value) {
     emit(value);
   else
     imm(e, value);
-  if (!host(dest) || compare_op(op)) finish_alu(e, op, dest);
+  if ((!host(dest) && dest != src) || compare_op(op)) finish_alu(e, op, dest);
 }
 
 void x86_alu(emitter_t *e, enum alu_op op, int dest, int lhs, int rhs) {
@@ -70,6 +85,23 @@ void x86_alu(emitter_t *e, enum alu_op op, int dest, int lhs, int rhs) {
   if (!dest) return;
   if ((!lhs || !rhs) && (op == OR || op == ADD || op == XOR)) {
     x86_move(e, dest, lhs ? lhs : rhs);
+    return;
+  }
+  if ((!lhs && op == SUB) || ((!lhs || !rhs) && op == NOR)) {
+    int src = lhs ? lhs : rhs;
+    int ext = op == SUB ? 3 : 2;
+    if (host(dest)) {
+      x86_move(e, dest, src);
+      operand(e, 0xf7, ext, dest);
+    } else {
+      load(e, src);
+      emit(0xf7, 0xc0 | (ext << 3));
+      save(e, dest);
+    }
+    return;
+  }
+  if (op == ADD && host(lhs) && host(rhs) && dest != lhs && dest != rhs) {
+    x86_scaled_add(e, dest, lhs, rhs, 0);
     return;
   }
   if (compare_op(op) && host(lhs)) {
@@ -91,10 +123,42 @@ void x86_alu(emitter_t *e, enum alu_op op, int dest, int lhs, int rhs) {
   finish_alu(e, op, dest);
 }
 
+void x86_scaled_add(emitter_t *e, int dest, int base, int index, int scale) {
+  int d = host(dest), b = host(base), x = host(index);
+  if (!b) load(e, base);
+  if (!x) {
+    operand(e, 0x8b, 1, index);
+    x = 1;
+  }
+  // LEA r32,[base + index*scale]. rbp/r13 require an explicit displacement.
+  unsigned rex = (d >= 8 ? 4 : 0) | (x >= 8 ? 2 : 0) | (b >= 8);
+  if (rex) emit(0x40 | rex);
+  bool disp = (b & 7) == 5;
+  emit(0x8d, (disp ? 0x44 : 0x04) | ((d & 7) << 3),
+       (scale << 6) | ((x & 7) << 3) | (b & 7));
+  if (disp) emit(0);
+  if (!d) save(e, dest);
+}
+
 void x86_shift(emitter_t *e, enum shift_op op, int dest, int src, int amount,
                bool variable) {
   static const uint8_t group[] = {[SHL] = 4, [SHR] = 5, [SAR] = 7, [ROR] = 1};
   if (!dest) return;
+  if (variable && op != ROR && host(amount) && __builtin_cpu_supports("bmi2")) {
+    // BMI2 SHLX/SHRX/SARX encode the count in inverted VEX.vvvv.
+    int d = host(dest), s = host(src);
+    emit(0xc4, 0xe2 ^ (d >= 8 ? 0x80 : 0) ^ (s >= 8 ? 0x20 : 0),
+         ((15 - host(amount)) << 3) | (op == SHL   ? 1
+                                       : op == SHR ? 3
+                                                   : 2),
+         0xf7);
+    if (s)
+      emit(0xc0 | ((d & 7) << 3) | (s & 7));
+    else
+      emit(0x47 | ((d & 7) << 3), reg(src));
+    if (!d) save(e, dest);
+    return;
+  }
   if (variable) operand(e, 0x8b, 1, amount);
   unsigned opcode = variable ? 0xd3 : 0xc1;
   if (host(dest)) {

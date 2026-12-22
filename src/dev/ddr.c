@@ -1,9 +1,33 @@
+#define _GNU_SOURCE
 #include "device.h"
 #include "cpu/jit.h"
 
 #define DDR_SIZE (256 * 1024 * 1024) // 0x08000000
 
+#if CONFIG_JIT_OPT
+#include <sys/mman.h>
+#include <unistd.h>
+
+static uint8_t *ddr;
+static int backing;
+
+__attribute__((constructor)) static void ddr_init(void) {
+  backing = memfd_create("nemu-ddr", MFD_CLOEXEC);
+  if (backing < 0 || ftruncate(backing, DDR_SIZE)) abort();
+  ddr = mmap(NULL, DDR_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, backing, 0);
+  if (ddr == MAP_FAILED) abort();
+}
+
+uint8_t *ddr_alias(uint8_t *base) {
+  uint8_t *alias = mmap(base, DDR_SIZE, PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_FIXED, backing, 0);
+  close(backing);
+  backing = -1;
+  return alias;
+}
+#else
 static uint8_t ddr[DDR_SIZE];
+#endif
 
 /* Memory accessing interfaces */
 

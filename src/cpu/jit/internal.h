@@ -29,14 +29,14 @@ void jit_flush_mmu(void);
 void jit_finish_instruction(void);
 typedef void (*jit_entry_t)(void);
 typedef uint64_t (*jit_enter_t)(void *, uint8_t *, jit_trace_t *, jit_entry_t,
-                                void **, uint32_t);
+                                uint32_t);
 typedef struct {
   uint32_t pc, end, links;
   jit_entry_t entry;
 } jit_block_t;
 
 typedef struct {
-  uint8_t *ram, *bram;
+  uint8_t *ram, *bram, *window;
   struct {
     uint32_t pc, bits;
     jit_entry_t entry;
@@ -73,6 +73,12 @@ static inline Inst fetch(const jit_cache_t *cache, uint32_t pc) {
 
 jit_entry_t jit_step_lookup(jit_cache_t *cache, uint32_t pc, Inst i);
 
+#if CONFIG_JIT_OPT
+bool window_init(jit_cache_t *cache);
+void window_reset(void);
+void window_protect(unsigned phys);
+void window_record(uint8_t *access, uint8_t *slow);
+#endif
 bool jit_cache_init(jit_cache_t *cache);
 void jit_cache_reset(jit_cache_t *cache);
 jit_entry_t jit_lookup(jit_cache_t *cache, uint32_t pc);

@@ -1,9 +1,9 @@
 #define _GNU_SOURCE
 #include "x86.h"
 #if CONFIG_JIT
+#include "device.h"
 #include <sys/mman.h>
 #include <unistd.h>
-#include "device.h"
 
 enum { CODE_SIZE = 1 << 23, BLOCK_RESERVE = 192 * (MAX_INSNS + 2) };
 extern device_t ddr_dev, bram_dev;
@@ -31,6 +31,9 @@ static bool map_code(jit_cache_t *cache) {
 }
 
 void jit_cache_reset(jit_cache_t *cache) {
+#if CONFIG_JIT_OPT
+  window_reset();
+#endif
   memset(cache->steps, 0, sizeof cache->steps);
   memset(cache->blocks, 0, sizeof cache->blocks);
   memset(&cache->trace, 0, sizeof cache->trace);
@@ -39,7 +42,8 @@ void jit_cache_reset(jit_cache_t *cache) {
       .cache = cache, .out = cache->rw, .limit = cache->rw + CODE_SIZE};
   x86_stubs(&stub);
   cache->next = stub.out;
-  for (unsigned j = 0; j < SLOTS; j++) cache->targets[j] = cache->rx;
+  for (unsigned j = 0; j < SLOTS; j++)
+    cache->targets[j] = cache->rx;
 }
 
 bool jit_cache_init(jit_cache_t *cache) {
@@ -53,6 +57,11 @@ bool jit_cache_init(jit_cache_t *cache) {
     if (!map_code(cache)) return false;
     cache->bram = bram_dev.map(0, BRAM_BYTES);
     cache->ram = ddr_dev.map(0, RAM_SIZE);
+#if CONFIG_JIT_OPT
+    if (!window_init(cache)) return false;
+#else
+    cache->window = cache->ram;
+#endif
   }
   jit_cache_reset(cache);
   return true;
@@ -63,12 +72,14 @@ jit_entry_t jit_lookup(jit_cache_t *cache, uint32_t pc) {
   jit_block_t *block = &cache->blocks[id];
   if (block->pc == pc) return block->entry;
   if (block->pc) jit_replay(cache, 0);
-  if (cache->next - cache->rw > CODE_SIZE - BLOCK_RESERVE) {
+  if (cache->next - cache->rw > CODE_SIZE - BLOCK_RESERVE - (BLOCK_ALIGN - 1)) {
     // History refers to the old block boundaries.
     jit_replay(cache, 0);
     jit_cache_reset(cache);
   }
 
+  // Direct links skip the PC tag check at the front of each block.
+  cache->next += (-(uintptr_t)(cache->next + TAG_BYTES)) & (BLOCK_ALIGN - 1);
   emitter_t e = {.cache = cache,
                  .start = pc,
                  .out = cache->next,
@@ -80,6 +91,10 @@ jit_entry_t jit_lookup(jit_cache_t *cache, uint32_t pc) {
   block->entry = (jit_entry_t)(cache->rx + (entry - cache->rw));
   for (uint32_t p = pc; p < block->end; p += 4)
     cache->trace.code[code_line(p & 0x1fffffff)] = 1;
+#if CONFIG_JIT_OPT
+  for (uint32_t p = pc & ~4095u; p < block->end; p += 4096)
+    window_protect(p & 0x1fffffff);
+#endif
   x86_link_block(cache, block);
   cache->targets[id] = cache->rx + (cache->next - cache->rw);
   if (getenv("NEMU_JIT_LOG"))
@@ -97,7 +112,7 @@ jit_entry_t jit_step_lookup(jit_cache_t *cache, uint32_t pc, Inst i) {
       cache->steps[id].bits == i.val)
     return cache->steps[id].entry;
 
-  if (cache->next - cache->rw > CODE_SIZE - BLOCK_RESERVE)
+  if (cache->next - cache->rw > CODE_SIZE - BLOCK_RESERVE - (BLOCK_ALIGN - 1))
     jit_cache_reset(cache);
   emitter_t e = {.cache = cache,
                  .start = pc,

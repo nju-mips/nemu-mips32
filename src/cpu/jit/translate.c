@@ -1,219 +1,216 @@
-#include "x86.h"
+#include "emit.h"
+#include "opt/passes.h"
 #if CONFIG_JIT
 
-// Reject unsupported encodings before emitting any partial instruction.
-static bool special(emitter_t *e, Inst i, uint32_t pc) {
-  int d = i.rd, s = i.rs, t = i.rt;
-  if (i.val == 0) return true;
-  if (i.func < 8) {
-    bool variable = i.func & 4;
-    static const enum shift_op shifts[] = {[0] = SHL, [2] = SHR, [3] = SAR};
-    unsigned kind = i.func & 3;
-    unsigned rotate = variable ? i.shamt : s;
-    if (kind == 1 || (rotate && (kind != 2 || rotate != 1))) return false;
-    x86_shift(e, rotate ? ROR : shifts[kind], d, t, variable ? s : i.shamt,
-              variable);
-    return true;
-  }
-  if (i.shamt) return false;
-  enum alu_op op;
-  switch (i.func) {
-  case 0x0a:
-  case 0x0b: // movz, movn
-    x86_cmov(e, d, s, t, i.func == 0x0b);
-    return true;
-  case 0x10:
-  case 0x12: // mfhi, mflo
-    if (s || t) return false;
-    x86_move(e, d, i.func == 0x10 ? REG_HI : REG_LO);
-    return true;
-  case 0x11:
-  case 0x13: // mthi, mtlo
-    if (d || t) return false;
-    x86_move(e, i.func == 0x11 ? REG_HI : REG_LO, s);
-    return true;
-  case 0x18:
-  case 0x19: // mult, multu
-    if (d) return false;
-    x86_mult(e, s, t, i.func == 0x18, 0);
-    return true;
-  case 0x1a:
-  case 0x1b:
-    if (d) return false;
-    x86_div(e, s, t, i.func == 0x1a);
-    return true;
-  case 0x20:
-  case 0x22: x86_checked(e, pc, d, s, t, false, i.func == 0x22); return true;
-  case 0x21: op = ADD; break; // addu
-  case 0x23: op = SUB; break; // subu
-  case 0x24: op = AND; break;
-  case 0x25: op = OR; break;
-  case 0x26: op = XOR; break;
-  case 0x27: op = NOR; break;
-  case 0x2a: op = SLT; break;
-  case 0x2b: op = SLTU; break;
-  default: return false;
-  }
-  x86_alu(e, op, d, s, t);
-  return true;
-}
-
-static bool special2(emitter_t *e, Inst i) {
-  if (i.shamt) return false;
-  switch (i.func) {
-  case 0:
-  case 1:
-  case 4:
-  case 5: // madd[u], msub[u]
-    if (i.rd) return false;
-    x86_mult(e, i.rs, i.rt, !(i.func & 1), i.func < 4 ? 1 : -1);
-    return true;
-  case 2: x86_alu(e, MUL, i.rd, i.rs, i.rt); return true;
-  case 32:
-  case 33: x86_count_leading(e, i.rd, i.rs, i.func == 33); return true;
-  default: return false;
-  }
-}
-
-static bool special3(emitter_t *e, Inst i) {
-  int shift = i.shamt;
-  switch (i.func) {
-  case 0: // ext
-    x86_extract(e, i.rt, i.rs, shift, UINT32_MAX >> (31 - i.rd));
-    return true;
-  case 4: // ins
-    if (shift > i.rd) return false;
-    x86_insert(e, i.rt, i.rs, shift,
-               (UINT32_MAX >> (31 - i.rd)) & (UINT32_MAX << shift));
-    return true;
-  case 32:
-    if (shift == 2)
-      x86_wsbh(e, i.rd, i.rt);
-    else if (shift == 16 || shift == 24)
-      x86_extend(e, i.rd, i.rt, shift == 16 ? 1 : 2);
-    else
-      return false;
-    return true;
-  default: return false;
-  }
-}
-
-static bool sequential(emitter_t *e, Inst i, uint32_t pc) {
-  static const enum alu_op immediate[] = {ADD, SLT, SLTU, AND, OR, XOR};
-  switch (i.op) {
-  case 0: return special(e, i, pc);
-  case 8: x86_checked(e, pc, i.rt, i.rs, i.simm, true, false); return true;
-  case 0x09 ... 0x0e: // addiu, slti, sltiu, andi, ori, xori
-    x86_imm(e, immediate[i.op - 9], i.rt, i.rs, i.op >= 0x0c ? i.uimm : i.simm);
-    return true;
-  case 0x0f: // lui
-    if (i.rs) return false;
-    x86_constant(e, i.rt, (uint32_t)i.uimm << 16);
-    return true;
-  case 0x11:
-    switch (i.fmt) {
-    case 0: case 3: // mfc1, mfhc1
-    case 4: case 7: // mtc1, mthc1
-      if (i.val & 0x7ff) return false;
-      x86_fpu_transfer(e, pc, i.rt, i.fs | (i.fmt & 1), i.fmt & 4);
-      return true;
-    case FPU_FMT_S:
-    case FPU_FMT_D:
-      if (i.func != 6 || i.ft) return false;
-      if (i.fmt == FPU_FMT_D && ((i.fs | i.fd) & 1)) return false;
-      x86_fpu_move(e, pc, i.fd, i.fs, i.fmt == FPU_FMT_D);
-      return true;
-    default: return false;
-    }
-  case 0x1c: return special2(e, i);
-  case 0x1f: return special3(e, i);
-  case 0x30: // ll and sc use the same memory semantics as exec/memory.h
-  case 0x38:
-    x86_memory(e, pc, i.rs, i.simm, i.rt, 4, i.op == 0x38, false);
-    if (i.op == 0x38) x86_constant(e, i.rt, 1);
-    return true;
-  case 0x22: // lwl at byte 3 and lwr at byte 0 read a complete word.
-  case 0x26: // Other offsets need the original instruction's merge semantics.
-    x86_memory(e, pc, i.rs, i.simm - (i.op == 0x22 ? 3 : 0), i.rt, 4,
-               false, false);
-    return true;
-  case 0x20:
-  case 0x21:
-  case 0x23: // lb, lh, lw
-  case 0x24:
-  case 0x25: // lbu, lhu
-  case 0x28:
-  case 0x29:
-  case 0x2b: // sb, sh, sw
-    x86_memory(e, pc, i.rs, i.simm, i.rt, (i.op & 3) + 1, i.op & 8,
-               !(i.op & 4));
-    return true;
-  default: return false;
-  }
-}
-
-// Fuse a known NOP only when interrupts are disabled. Otherwise return
-// to the dispatcher with the branch target and delay-slot state intact.
-static bool branch(emitter_t *e, Inst i, uint32_t pc) {
-  uint32_t next = pc + 8;
-  enum condition cond;
-  int rhs = 0;
-  switch (i.op) {
-  case 0: // jr, jalr
-    if (i.rt || i.shamt) return false;
-    if (i.func == 9 && i.rd != i.rs)
-      x86_constant(e, i.rd, next);
-    else if (i.func != 8 || i.rd)
-      return false;
-    x86_jump_reg(e, next, i.rs);
-    return true;
-  case 1: // bltz, bgez, bltzal, bgezal
-    if (i.rt & ~0x11) return false;
-    if (i.rt & 0x10) x86_constant(e, R_ra, next);
-    cond = (i.rt & 1) ? GE : LT;
-    break;
-  case 2:
-  case 3: // j, jal
-    if (i.op == 3) x86_constant(e, R_ra, next);
-    x86_jump(e, next, (pc & 0xf0000000u) | (i.addr << 2));
-    return true;
-  case 4:
-  case 5: // beq, bne
-    cond = i.op == 4 ? EQ : NE;
-    rhs = i.rt;
-    break;
-  case 6:
-  case 7: // blez, bgtz
-    if (i.rt) return false;
-    cond = i.op == 6 ? LE : GT;
-    break;
-  default: return false;
-  }
-  x86_branch(e, next, pc + 4 + i.simm * 4, cond, i.rs, rhs);
-  return true;
-}
-
-// Raise the diagnostic only when execution reaches the instruction.
-// Translation may have looked ahead past a fault or a write to code.
+// Translation can look past a fault or a store to code. Diagnose only
+// when the generated block actually reaches this instruction.
 static void unsupported(Inst i) {
   eprintf("JIT unsupported instruction at pc=%08x instr=%08x\n", cpu.pc, i.val);
   exit(EXIT_FAILURE);
 }
 
-uint32_t jit_translate(emitter_t *e, const jit_cache_t *cache) {
-  uint32_t pc = e->start;
-  unsigned limit = e->single ? 1 : MAX_INSNS;
-  for (unsigned n = 0; n < limit && (e->single || direct(pc)); n++, pc += 4) {
-    if (!e->single) e->inst = fetch(cache, pc);
-    Inst i = e->inst;
-    if (sequential(e, i, pc)) continue;
-    e->delay = e->single || !direct(pc + 4) || fetch(cache, pc + 4).val;
-    if (branch(e, i, pc)) return pc + (e->delay ? 4 : 8);
-    jit_helper_t helper = jit_select_helper(i);
-    x86_helper(e, pc, helper ? helper : unsupported);
-    return pc + 4;
+static void memory(emitter_t *e, const ir_insn_t *op, uint32_t pc) {
+  Inst i = op->raw;
+  bool merge = i.op == 0x22 || i.op == 0x26;
+  bool atomic = i.op == 0x30 || i.op == 0x38;
+  int width = merge || atomic ? 4 : (i.op & 3) + 1;
+  // LWL at byte 3 and LWR at byte 0 read a complete word. Other offsets
+  // use the original instruction's merge semantics on the slow path.
+  int offset = i.simm - (i.op == 0x22 ? 3 : 0);
+  x86_memory(e, pc, op->lhs, offset, op->dst, width, op->kind == IR_STORE,
+             !(i.op & 4));
+  if (i.op == 0x38) x86_constant(e, op->dst, 1);
+}
+
+// Low bits proven zero along this path. A slow memory operation
+// leaves the trace, so successful alignment tests also establish facts.
+static void track_alignment(emitter_t *e, const ir_insn_t *op) {
+  int d = op->dst, s = op->lhs;
+  if (op->kind != IR_NOP && op->kind != IR_LOAD && op->kind != IR_STORE) {
+    if (ir_pure(op)) {
+      unsigned align = 0;
+      if (op->kind == IR_CONST) align = ~op->imm;
+      if (op->kind == IR_MOVE) align = e->alignment[s];
+      if (op->kind == IR_IMM && op->alu == ADD)
+        align = e->alignment[s] & ~op->imm;
+      if (op->kind == IR_SCALED_ADD)
+        align = e->alignment[s] & ((1u << op->imm) - 1);
+      // Retain only consecutive low zero bits. Carries can affect bit 1
+      // whenever the least significant bit is unknown.
+      if (d) e->alignment[d] = (align & 1) ? (align & 3) : 0;
+    } else if (op->kind != IR_CMP_BRANCH && (op->kind != IR_BRANCH || d))
+      memset(e->alignment, 0, sizeof e->alignment);
   }
-  x86_jump(e, pc, pc);
+}
+
+static void emit_op(emitter_t *e, const ir_insn_t *op, uint32_t pc) {
+  Inst i = op->raw;
+  e->inst = i;
+  int d = op->dst, s = op->lhs, t = op->rhs;
+  track_alignment(e, op);
+  switch (op->kind) {
+  case IR_NOP: break;
+  case IR_CONST: x86_constant(e, d, op->imm); break;
+  case IR_MOVE: x86_move(e, d, s); break;
+  case IR_ALU: x86_alu(e, op->alu, d, s, t); break;
+  case IR_IMM: x86_imm(e, op->alu, d, s, op->imm); break;
+  case IR_SHIFT: x86_shift(e, op->shift, d, s, op->imm, false); break;
+  case IR_SHIFT_VAR: x86_shift(e, op->shift, d, s, t, true); break;
+  case IR_SCALED_ADD: x86_scaled_add(e, d, s, t, op->imm); break;
+  case IR_LOAD:
+  case IR_STORE: memory(e, op, pc); break;
+  case IR_CHECKED:
+    x86_checked(e, pc, d, s, i.op ? i.simm : t, i.op == 8,
+                !i.op && i.func == 0x22);
+    break;
+  case IR_CMOV: x86_cmov(e, d, s, t, i.func == 11); break;
+  case IR_HILO: {
+    int reg = (i.func & 2) ? REG_LO : REG_HI;
+    if (i.func & 1)
+      x86_move(e, reg, s);
+    else
+      x86_move(e, d, reg);
+    break;
+  }
+  case IR_MULT:
+    x86_mult(e, s, t, !(i.func & 1), !i.op ? 0 : i.func < 4 ? 1 : -1);
+    break;
+  case IR_DIV: x86_div(e, s, t, i.func == 0x1a); break;
+  case IR_CLZ: x86_count_leading(e, i.rd, s, i.func == 33); break;
+  case IR_EXT: x86_extract(e, d, s, i.shamt, UINT32_MAX >> (31 - i.rd)); break;
+  case IR_INS:
+    x86_insert(e, d, s, i.shamt,
+               (UINT32_MAX >> (31 - i.rd)) & (UINT32_MAX << i.shamt));
+    break;
+  case IR_BSHFL:
+    if (i.shamt == 2)
+      x86_wsbh(e, i.rd, i.rt);
+    else
+      x86_extend(e, i.rd, i.rt, i.shamt == 16 ? 1 : 2);
+    break;
+  case IR_FP_TRANSFER:
+    x86_fpu_transfer(e, pc, i.rt, i.fs | (i.fmt & 1), i.fmt & 4);
+    break;
+  case IR_FP_MOVE: x86_fpu_move(e, pc, i.fd, i.fs, i.fmt == FPU_FMT_D); break;
+  case IR_CMP_BRANCH:
+    x86_predicate_branch(e, pc + 8, op->imm, op[-1].alu == SLTU,
+                         op->cond == EQ);
+    break;
+  case IR_BRANCH:
+    if (d) x86_constant(e, d, pc + 8);
+    x86_branch(e, pc + 8, op->imm, op->cond, s, t);
+    break;
+  case IR_JUMP:
+    if (d) x86_constant(e, d, pc + 8);
+    x86_jump(e, pc + 8, op->imm);
+    break;
+  case IR_JUMP_REG:
+    if (d) x86_constant(e, d, pc + 8);
+    x86_jump_reg(e, pc + 8, s);
+    break;
+  case IR_HELPER: x86_helper(e, pc, jit_select_helper(i) ?: unsupported); break;
+  }
+}
+
+static void emit_segment(emitter_t *e, const ir_block_t *block) {
+  const ir_insn_t *last = &block->insn[block->count - 1];
+  e->alignment[IR_TEMP] = 0;
+  e->alignment[0] = 3;
+  if (!e->loop && block->live_in) x86_move(e, IR_TEMP, block->local);
+  if (block->local) {
+    e->alignment[IR_TEMP] = e->alignment[block->local];
+    e->alignment[block->local] = 0;
+  }
+  for (unsigned n = 0; n < block->count; n++) {
+    const ir_insn_t *op = &block->insn[n];
+    // On a split edge the predicate is a known constant on each
+    // successor. Keep CMP adjacent to Jcc and write the result there.
+    e->flags_only = e->extend && last->kind == IR_CMP_BRANCH &&
+                    n + 2 == block->count && op->dst != IR_TEMP;
+    // Forward only within straight-line code, never through helper exits.
+    if (!ir_pure(op) && op->kind != IR_LOAD && op->kind != IR_STORE &&
+        (op->kind != IR_BRANCH || op->dst))
+      e->saved_at = NULL;
+    emit_op(e, op, block->start + n * 4);
+    if (!ir_pure(op) && op->kind != IR_LOAD) e->saved_at = NULL;
+    if (e->flags_only) {
+      e->exits[e->nexits].predicate = op->dst;
+      e->exits[e->nexits].value = last->cond == NE;
+    }
+    if (op->kind == IR_CMP_BRANCH && e->extend && op[-1].dst != IR_TEMP)
+      x86_constant(e, op[-1].dst, op->cond == EQ);
+    if (op->kind != IR_NOP && op->dst == IR_TEMP && !ir_store_only(op))
+      e->spill = block->local;
+    if (e->spill && n + 1 == block->limit) {
+      x86_move(e, e->spill, IR_TEMP);
+      e->spill = 0;
+    }
+  }
+  if (last->kind < IR_BRANCH) x86_jump(e, block->end, block->end);
+}
+
+// A failed guard runs the same guest block with per-access checks.
+// Only the backedge needs another history entry for the fast version.
+static void emit_loop(emitter_t *e, const ir_block_t *block, uint32_t inputs) {
+  int first = __builtin_ctz(inputs);
+  load(e, first);
+  for (int r = first + 1; r < 32; r++)
+    if (inputs & (1u << r)) operand(e, 0x0b, 0, r);
+  emit(0xa8, 3, 0x0f, 0x85);
+  imm(e, 0);
+  uint8_t *cold = e->out - 4;
+  if (block->live_in) x86_move(e, IR_TEMP, block->local);
+  emit(0xeb, 0);
+  uint8_t *initial = e->out - 1;
+  e->loop = e->out;
+  x86_history(e);
+  patch_skip(e, initial);
+  for (int r = 1; r < 32; r++)
+    if (inputs & (1u << r)) e->alignment[r] = 3;
+  emit_segment(e, block);
+  int32_t distance = e->out - (cold + 4);
+  memcpy(cold, &distance, 4);
+  e->loop = NULL;
+  memset(e->alignment, 0, sizeof e->alignment);
+}
+
+uint32_t jit_translate(emitter_t *e, const jit_cache_t *cache) {
+  ir_block_t block;
+  uint32_t pc = e->start;
+  // Continue along the fall-through of a forward branch. Each segment
+  // has its own register allocation so either successor sees all writes.
+  do {
+    unsigned limit = MAX_INSNS - (pc - e->start) / 4;
+    ir_decode(&block, cache, pc, e->single, e->inst, limit);
+    unsigned inputs = 0;
+    const ir_insn_t *last = &block.insn[block.count - 1];
+#if CONFIG_JIT_OPT
+    if (!e->single && block.count > 1) {
+      ir_optimize(&block);
+      uint32_t pinned = 0;
+      for (int r = 1; r < 32; r++)
+        if (host(r)) pinned |= 1u << r;
+      if (block.start == e->start) inputs = ir_loop_inputs(&block);
+      ir_allocate(&block, pinned, inputs);
+      // Hoist the temporary load only if the loop never modifies it.
+      if (inputs && block.live_in) {
+        for (unsigned i = 0; i < block.limit; i++)
+          if (block.insn[i].kind != IR_NOP && block.insn[i].dst == IR_TEMP &&
+              !ir_store_only(&block.insn[i]))
+            inputs = 0;
+      }
+    }
+#endif
+    e->delay = block.delay;
+    e->extend = HAS_CONFIG(JIT_OPT) && !block.delay &&
+                (last->kind == IR_BRANCH || last->kind == IR_CMP_BRANCH) &&
+                last->imm > block.end && direct(block.end) &&
+                block.end - e->start < 4 * MAX_INSNS;
+    if (inputs) emit_loop(e, &block, inputs);
+    emit_segment(e, &block);
+    pc = block.end;
+  } while (e->extend);
+  x86_finish_exits(e);
   return pc;
 }
 #endif

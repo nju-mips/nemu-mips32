@@ -17,6 +17,7 @@ CONFIG_CMDLINE_ADDR=0xbfc10000
 # CONFIG_MMU_CACHE is not set
 # CONFIG_DECODE_CACHE is not set
 CONFIG_JIT=y
+CONFIG_JIT_OPT=y
 # end of NEMU-MIPS32 features
 
 #

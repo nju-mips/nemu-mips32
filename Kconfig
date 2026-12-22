@@ -75,6 +75,16 @@ config JIT
     Unsupported instructions or initialization failures stop execution.
     Leave this disabled to build the interpreter.
 
+config JIT_OPT
+  bool "Optimize JIT basic blocks"
+  depends on JIT
+  default y
+  help
+    Fold constants, simplify expressions, eliminate dead writes and
+    combine instructions before x86 code generation. Batch execution
+    can join basic blocks and uses a protected 4 GiB virtual address
+    window for DDR. Disable for explicit checks and unoptimized JIT.
+
 endmenu
 
 menu "NEMU-MIPS32 debug options"
